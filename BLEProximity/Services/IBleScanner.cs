@@ -19,6 +19,8 @@ public interface IBleScanner : IDisposable
     bool IsScanning { get; }
     bool IsDiscoveryActive { get; }
     event EventHandler<BleAdvertisementReceivedEventArgs>? AdvertisementReceived;
+    event EventHandler? ScanningStateChanged;
+    event EventHandler? DevicesChanged;
     void Start();
     void Stop();
     void StartDiscovery(TimeSpan duration);

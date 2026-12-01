@@ -24,26 +24,24 @@ Karena harus pairing dulu baru bisa di tambahkan dan hanya bisa ke HP saja, kare
 - Buffer hysteresis minimum 5 dBm untuk mencegah osilasi
 - Konfigurasi threshold yang fleksibel (-50 hingga -95 dBm)
 
-### 🔄 **State Machine Proximity**
-- State machine yang jelas: InRange → OutOfRangePending → Countdown → Executing
-- Timeout yang dapat dikonfigurasi sebelum memicu countdown
-- Grace period saat startup untuk menghindari eksekusi yang tidak diinginkan
+### 🔄 **Monitoring Proximity**
+- Timeout dan countdown baru dimulai setelah semua target yang dipantau keluar dari jangkauan.
+- Sinyal dari satu target yang kembali dalam jangkauan membatalkan countdown.
+- Bluetooth mati, sleep, atau perubahan target membatalkan countdown. Setelah pulih, aplikasi menunggu beacon baru.
 
-### 📱 **Notifikasi Toast dengan Countdown**
-- Notifikasi Windows Toast dengan countdown 3 detik
-- Dapat dibatalkan jika perangkat kembali dalam jangkauan
-- Informasi perangkat dan perintah yang akan dijalankan
+### 📱 **Notifikasi Countdown**
+- Durasi dapat diatur antara 1–30 detik (default: 3 detik).
+- Tray menampilkan status adapter, perangkat yang menahan aksi, waktu beacon terakhir, dan alasan pembatalan.
 
 ### 🛠️ **Eksekusi Perintah Kustom**
 - Preset perintah: Lock Workstation, Mute Volume
-- Dukungan script kustom dengan placeholder dinamis
-- Timeout eksekusi 30 detik dengan penanganan error
+- Custom Script menyimpan path dan argumen, termasuk placeholder `{mac}`, `{name}`, `{rssi}`, dan `{timestamp}`.
+- Activity Log membedakan eksekusi berhasil, gagal, timeout, dan dibatalkan.
 
-### 👥 **Dukungan Multi-Device** (Belum di test dan belum stabil)
-- Memantau hingga 10 perangkat tepercaya secara bersamaan
-- Mode single-device atau multi-device
-- Logika "semua perangkat out-of-range" untuk memicu aksi
-- **Rename perangkat**: Klik kanan pada trusted device untuk mengubah nama
+### 👥 **Dukungan Multi-Device**
+- Simpan hingga 10 perangkat tepercaya.
+- Mode single-device hanya memantau target pilihan, tanpa menghapus perangkat lain dari daftar.
+- Mode multi-device memantau semua perangkat tepercaya. Aksi tidak dijalankan hingga masing-masing target pernah mengirim sinyal yang dapat dinilai dalam sesi monitoring tersebut.
 
 ### 🎯 **System Tray Integration**
 - Berjalan di background dengan ikon system tray
@@ -110,10 +108,15 @@ dotnet run --project BLEProximity/BLEProximity.csproj
    - **Grace Period**: Delay setelah startup sebelum monitoring aktif (0-30 detik)
    - **Missing Beacon Grace**: Toleransi hilangnya beacon sebelum dianggap out-of-range (1-30 detik)
 
-### 5. **Mode Multi-Device** (Belum di test dan belum stabil)
-   - Toggle "Use Multi-Device Mode" untuk memantau beberapa perangkat
-   - Perintah hanya dijalankan jika **semua** perangkat out-of-range
-   - Dibatalkan jika **salah satu** perangkat kembali in-range
+### 5. **Pilih Mode Monitoring**
+   - Untuk single-device, klik kanan perangkat tepercaya → **Use as Single-Device Target**.
+   - Aktifkan **Multi-device mode** jika aksi hanya boleh berjalan ketika semua perangkat tepercaya menjauh.
+
+### 6. **Kalibrasi Smart Ring atau Beacon**
+   - Buka **Calibration**, lalu klik **Record Near** ketika berada dekat komputer.
+   - Klik **Record Far** pada jarak ketika aksi seharusnya berjalan.
+   - Klik **Use Recommendation**, lalu **Save Settings** jika kedua pengukuran cukup terpisah.
+   - Kalibrasi mengaktifkan **Simulation** untuk sesi ini. Lihat hasilnya di **Log**, lalu nonaktifkan simulasi untuk mengaktifkan aksi sungguhan.
 
 ## 🎨 Interface Pengguna
 
@@ -125,24 +128,20 @@ dotnet run --project BLEProximity/BLEProximity.csproj
 - **Activity Log**: Log aktivitas dan status monitoring
 
 ### System Tray
-- **Icon Status**: 
-  - 🟢 Hijau: In Range
-  - 🟡 Kuning: Out of Range Pending
-  - 🔴 Merah: Countdown/Executing
-  - ⚫ Abu-abu: No Device/Cancelled
-- **Context Menu**: Status perangkat, pengaturan, dan kontrol eksekusi
-- **Tooltip**: Informasi perangkat dan RSSI terkini
+- **Context Menu**: Status adapter, countdown, perangkat yang sedang dipantau, dan kontrol pause/exit.
+- **Tooltip**: Ringkasan status monitoring dan perangkat.
 
 ## 🔧 Konfigurasi Lanjutan
 
 ### File Konfigurasi
-Lokasi: `%APPDATA%\BLEProximity\config.json`
+Lokasi: `%APPDATA%\BLE Proximity\config.json`
 
 ```json
 {
   "startWithWindows": false,
   "useMultiDevice": false,
   "darkMode": false,
+  "singleTargetMac": "AABBCCDDEEFF",
   "trustedDevices": [
     {
       "name": "Smart Ring",
@@ -155,7 +154,8 @@ Lokasi: `%APPDATA%\BLEProximity\config.json`
   "rssiAlpha": 0.3,
   "commandPreset": "LockWorkstation",
   "gracePeriodSec": 5,
-  "missingBeaconGraceSec": 3
+  "missingBeaconGraceSec": 3,
+  "countdownSec": 3
 }
 ```
 
@@ -180,7 +180,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run
 ### Komponen Utama
 - **BleScanner**: Pemindaian BLE menggunakan WinRT APIs
 - **RssiSmoother**: Smoothing sinyal dengan EMA
-- **ProximityMonitor**: State machine dengan Stateless library
+- **ProximityMonitor**: Status per perangkat dan keputusan aksi untuk satu atau semua target
 - **ToastNotifier**: Notifikasi Windows dengan countdown
 - **CommandExecutor**: Eksekusi perintah dengan timeout
 - **ConfigManager**: Persistensi konfigurasi JSON
@@ -191,7 +191,6 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run
 - **Hardcodet.NotifyIcon.Wpf**: System tray integration
 - **Microsoft.Toolkit.Uwp.Notifications**: Toast notifications
 - **CommunityToolkit.Mvvm**: MVVM framework
-- **Stateless**: State machine library
 - **System.Text.Json**: JSON serialization
 
 ### Design Patterns
@@ -204,20 +203,11 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run
 
 ### Menjalankan Tests
 ```bash
-# Unit tests
+# Jalankan pada Windows dengan .NET 8 SDK
 dotnet test BLEProximity.Tests/BLEProximity.Tests.csproj
-
-# Property-based tests dengan FsCheck
-dotnet test --filter "Category=Property"
-
-# Integration tests
-dotnet test --filter "Category=Integration"
 ```
 
-### Test Coverage
-- **Property-Based Testing**: 16 properties dengan FsCheck
-- **Unit Testing**: Komponen individual dan edge cases
-- **Integration Testing**: Lifecycle aplikasi dan persistensi
+Untuk uji dengan adapter sungguhan, aktifkan **Simulation**, pantau dua perangkat, lalu jauhkan keduanya. Pastikan satu perangkat yang kembali membatalkan countdown. Ulangi dengan Bluetooth off/on dan sleep/resume; scanner harus pulih tanpa menjalankan aksi berdasarkan countdown lama.
 
 ## 🐛 Troubleshooting
 

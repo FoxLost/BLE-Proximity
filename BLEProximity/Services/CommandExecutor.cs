@@ -1,32 +1,32 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using BLEProximity.Models;
 
 namespace BLEProximity.Services;
 
-/// <summary>
-/// Executes configured commands when the proximity monitor triggers.
-/// Supports placeholder substitution, process timeout enforcement, and error handling.
-/// </summary>
 public class CommandExecutor : ICommandExecutor
 {
     private const int MaxExecutablePathLength = 260;
     private const int MaxArgumentsLength = 8191;
-    private static readonly TimeSpan ProcessTimeout = TimeSpan.FromSeconds(30);
-
-    private readonly IToastNotifier? _toastNotifier;
+    private static readonly TimeSpan DefaultProcessTimeout = TimeSpan.FromSeconds(30);
+    private readonly TimeSpan _processTimeout;
 
     [DllImport("user32.dll")]
     private static extern bool LockWorkStation();
 
-    public CommandExecutor(IToastNotifier? toastNotifier = null)
+    public CommandExecutor()
+        : this(DefaultProcessTimeout)
     {
-        _toastNotifier = toastNotifier;
     }
 
-    /// <summary>
-    /// Substitutes placeholders in the arguments string with values from the device context.
-    /// </summary>
+    internal CommandExecutor(TimeSpan processTimeout)
+    {
+        if (processTimeout <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(processTimeout));
+        _processTimeout = processTimeout;
+    }
+
     public static string SubstitutePlaceholders(string arguments, DeviceContext context)
     {
         if (string.IsNullOrEmpty(arguments))
@@ -39,99 +39,123 @@ public class CommandExecutor : ICommandExecutor
             .Replace("{timestamp}", context.Timestamp.ToString("o"), StringComparison.OrdinalIgnoreCase);
     }
 
-    public async Task ExecuteAsync(CommandConfig config, DeviceContext context)
+    public async Task<CommandExecutionResult> ExecuteAsync(
+        string preset,
+        CommandConfig config,
+        DeviceContext context,
+        CancellationToken cancellationToken)
     {
-        Console.WriteLine($"[CommandExecutor] ExecuteAsync called with: {config.ExecutablePath} {config.Arguments}");
-        
-        var executablePath = config.ExecutablePath;
-        var arguments = config.Arguments;
+        ArgumentNullException.ThrowIfNull(config);
+        ArgumentNullException.ThrowIfNull(context);
 
-        // Apply defaults if not configured
-        if (string.IsNullOrWhiteSpace(executablePath))
+        if (cancellationToken.IsCancellationRequested)
         {
-            Console.WriteLine("[CommandExecutor] No executable configured, using default LockWorkStation");
-            executablePath = "rundll32.exe";
-            arguments = "user32.dll,LockWorkStation";
+            return new(CommandExecutionResultKind.Cancelled, "Command execution was cancelled.");
         }
 
-        // Handle LockWorkstation directly via Win32 API (most reliable)
-        if (executablePath.Equals("rundll32.exe", StringComparison.OrdinalIgnoreCase)
-            && arguments.Contains("LockWorkStation", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(preset, "LockWorkstation", StringComparison.OrdinalIgnoreCase))
         {
-            Console.WriteLine("[CommandExecutor] Locking workstation via Win32 API");
-            LockWorkStation();
-            Console.WriteLine("[CommandExecutor] LockWorkStation API call completed");
-            return;
+            try
+            {
+                return LockWorkStation()
+                    ? new(CommandExecutionResultKind.Succeeded, "Workstation locked.")
+                    : new(CommandExecutionResultKind.LockFailed, "Windows could not lock the workstation.");
+            }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+            {
+                return new(CommandExecutionResultKind.LockFailed, "Workstation locking is not available on this system.");
+            }
         }
 
-        // Enforce length limits
+        var executablePath = config.ExecutablePath?.Trim() ?? string.Empty;
+        var arguments = config.Arguments ?? string.Empty;
+        if (executablePath.Length == 0)
+        {
+            return new(CommandExecutionResultKind.InvalidConfiguration, "Choose an executable before running this command.");
+        }
         if (executablePath.Length > MaxExecutablePathLength)
-            executablePath = executablePath[..MaxExecutablePathLength];
+        {
+            return new(CommandExecutionResultKind.InvalidConfiguration, "The executable path is too long.");
+        }
         if (arguments.Length > MaxArgumentsLength)
-            arguments = arguments[..MaxArgumentsLength];
-
-        // Substitute placeholders
-        var substitutedArguments = SubstitutePlaceholders(arguments, context);
-        System.Diagnostics.Debug.WriteLine($"[CommandExecutor] Final command: {executablePath} {substitutedArguments}");
+        {
+            return new(CommandExecutionResultKind.InvalidConfiguration, "The command arguments are too long.");
+        }
 
         var startInfo = new ProcessStartInfo
         {
             FileName = executablePath,
-            Arguments = substitutedArguments,
-            UseShellExecute = true,
+            Arguments = SubstitutePlaceholders(arguments, context),
+            UseShellExecute = false,
+            CreateNoWindow = true,
             WindowStyle = ProcessWindowStyle.Hidden
         };
 
         Process? process = null;
         try
         {
-            System.Diagnostics.Debug.WriteLine($"[CommandExecutor] Starting process: {executablePath}");
             process = Process.Start(startInfo);
-
-            if (process == null)
+            if (process is null)
             {
-                System.Diagnostics.Debug.WriteLine($"[CommandExecutor] Failed to start process: {executablePath}");
-                Debug.WriteLine($"[CommandExecutor] Failed to start process: {executablePath}");
-                return;
+                return new(CommandExecutionResultKind.StartFailed, "The command could not be started.");
             }
 
-            System.Diagnostics.Debug.WriteLine($"[CommandExecutor] Process started successfully, PID: {process.Id}");
-
-            // UseShellExecute=true may not support WaitForExitAsync for all processes
-            // Use a simple timeout wait
+            using var timeout = new CancellationTokenSource(_processTimeout);
+            using var waitCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+                cancellationToken,
+                timeout.Token);
             try
             {
-                var exited = process.WaitForExit((int)ProcessTimeout.TotalMilliseconds);
-                if (!exited)
-                {
-                    System.Diagnostics.Debug.WriteLine($"[CommandExecutor] Process '{executablePath}' exceeded timeout. Killing.");
-                    Debug.WriteLine($"[CommandExecutor] Process '{executablePath}' exceeded timeout. Killing.");
-                    try { process.Kill(entireProcessTree: true); } catch { }
-                }
-                else
-                {
-                    System.Diagnostics.Debug.WriteLine($"[CommandExecutor] Process completed with exit code: {process.ExitCode}");
-                }
+                await process.WaitForExitAsync(waitCancellation.Token);
             }
-            catch (InvalidOperationException)
+            catch (OperationCanceledException)
             {
-                // Process already exited or no handle available (common with UseShellExecute)
-                System.Diagnostics.Debug.WriteLine("[CommandExecutor] Process handle not available (UseShellExecute), assuming success");
+                TryKillProcessTree(process);
+                await WaitForCleanupAsync(process);
+
+                return cancellationToken.IsCancellationRequested
+                    ? new(CommandExecutionResultKind.Cancelled, "Command execution was cancelled.")
+                    : new(CommandExecutionResultKind.TimedOut, "The command timed out and was stopped.");
             }
 
-            await Task.CompletedTask; // Keep method async-compatible
+            return process.ExitCode == 0
+                ? new(CommandExecutionResultKind.Succeeded, "Command completed successfully.")
+                : new(CommandExecutionResultKind.NonZeroExit, $"The command exited with code {process.ExitCode}.");
         }
-        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception
-                                    || ex is InvalidOperationException
-                                    || ex is ObjectDisposedException)
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or ObjectDisposedException)
         {
-            System.Diagnostics.Debug.WriteLine($"[CommandExecutor] Command execution failed: {ex}");
-            Debug.WriteLine($"[CommandExecutor] Command execution failed: {ex.Message}");
-            _toastNotifier?.ShowCountdownToast("Command Failed", $"Could not execute: {executablePath} - {ex.Message}", 0);
+            return new(CommandExecutionResultKind.StartFailed, $"The command could not be started: {ex.Message}");
         }
         finally
         {
             process?.Dispose();
+        }
+    }
+
+    private static void TryKillProcessTree(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+            }
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or NotSupportedException)
+        {
+            // The process may have exited between the timeout and cleanup.
+        }
+    }
+
+    private static async Task WaitForCleanupAsync(Process process)
+    {
+        try
+        {
+            await process.WaitForExitAsync(CancellationToken.None);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+        {
+            // No process handle remains to wait on.
         }
     }
 }

@@ -1,6 +1,6 @@
 using System.Windows;
 using System.Windows.Threading;
-using BLEProximity.Models;
+using Microsoft.Win32;
 using BLEProximity.Services;
 using BLEProximity.ViewModels;
 using Hardcodet.Wpf.TaskbarNotification;
@@ -18,13 +18,12 @@ public partial class App : Application
     [return: MarshalAs(UnmanagedType.Bool)]
     static extern bool AllocConsole();
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    static extern bool FreeConsole();
-
     private SingleInstanceManager? _singleInstanceManager;
     private IBleScanner? _bleScanner;
-    private IProximityMonitor? _proximityMonitor;
+    private MainViewModel? _viewModel;
+    private bool _systemEventsSubscribed;
+    private bool _sleeping;
+    private bool _sessionLocked;
     private TaskbarIcon? _taskbarIcon;
     private WindowBehaviorManager? _windowBehaviorManager;
     private bool _debugLoggingEnabled;
@@ -33,139 +32,55 @@ public partial class App : Application
     {
         _debugLoggingEnabled = e.Args.Any(arg => arg.Equals("--debug-console", StringComparison.OrdinalIgnoreCase))
             || Environment.GetEnvironmentVariable("BLE_PROXIMITY_DEBUG") == "1";
-
         if (_debugLoggingEnabled)
-        {
             AllocConsole();
-            WriteStartupDebugLog("=== BLE Proximity App Debug Console ===");
-            WriteStartupDebugLog($"Started at: {DateTime.Now}");
-        }
 
         base.OnStartup(e);
-
         try
         {
-            WriteStartupDebugLog("Starting single-instance check...");
-            
-            // Step 1: Single-instance check (Mutex) as first operation
             _singleInstanceManager = new SingleInstanceManager();
-        try
-        {
-            bool acquired = _singleInstanceManager.TryAcquire();
-            if (!acquired)
+            if (!_singleInstanceManager.TryAcquire())
             {
-                // Another instance is running - send restore message and terminate
                 _singleInstanceManager.SendRestoreMessage();
-                _singleInstanceManager.Dispose();
-                _singleInstanceManager = null;
                 Shutdown();
                 return;
             }
-        }
-        catch (SingleInstanceException ex)
-        {
-            // Mutex acquisition failed due to permissions or system resource issues
-            MessageBox.Show(
-                ex.Message,
-                "BLE Proximity - Startup Error",
-                MessageBoxButton.OK,
-                MessageBoxImage.Error);
-            _singleInstanceManager?.Dispose();
-            _singleInstanceManager = null;
-            Shutdown();
-            return;
-        }
 
-        // Step 2: Load configuration via ConfigManager (handles corrupt file with modal notification)
-        var notificationService = new MessageBoxNotificationService();
-        var configManager = new ConfigManager();
-        var config = configManager.Load();
+            var notificationService = new MessageBoxNotificationService();
+            var configManager = new ConfigManager();
+            new ShortcutInstaller().EnsureShortcutExists();
 
-        // Step 3: Initialize ShortcutInstaller (ensure toast shortcut exists)
-        var shortcutInstaller = new ShortcutInstaller();
-        shortcutInstaller.EnsureShortcutExists();
+            var smoother = new RssiSmoother();
+            _bleScanner = new BleScanner(smoother, Dispatcher);
+            var trayManager = new TrayManager();
+            _viewModel = new MainViewModel(_bleScanner, smoother, new ProximityMonitor(), new ToastNotifier(),
+                new CommandExecutor(), configManager, new StartupManager(), trayManager, notificationService);
+            var mainWindow = new MainWindow { DataContext = _viewModel };
+            MainWindow = mainWindow;
+            _viewModel.ApplyCurrentTheme();
 
-        // Step 4: Create all services with manual composition
-        var rssiSmoother = new RssiSmoother();
-        rssiSmoother.Alpha = config.RssiAlpha;
-
-        _bleScanner = new BleScanner(rssiSmoother, notificationService, Dispatcher.CurrentDispatcher);
-
-        var proximityMonitor = new ProximityMonitor();
-        proximityMonitor.Configure(new ProximityConfig
-        {
-            InRangeThreshold = config.InRangeThreshold,
-            OutOfRangeThreshold = config.OutOfRangeThreshold,
-            OutOfRangeTimeoutSec = config.OutOfRangeTimeoutSec,
-            GracePeriodSec = config.GracePeriodSec
-        });
-        _proximityMonitor = proximityMonitor;
-
-        var multiDevicePolicy = new MultiDevicePolicy(
-            config.InRangeThreshold,
-            config.OutOfRangeThreshold,
-            config.OutOfRangeTimeoutSec,
-            !config.UseMultiDevice);
-        var toastNotifier = new ToastNotifier();
-        var commandExecutor = new CommandExecutor(toastNotifier);
-        var trayManager = new TrayManager();
-        var startupManager = new StartupManager();
-
-        // Step 5: Create MainViewModel with all services
-        var viewModel = new MainViewModel(
-            _bleScanner,
-            rssiSmoother,
-            _proximityMonitor,
-            toastNotifier,
-            commandExecutor,
-            configManager,
-            startupManager,
-            trayManager,
-            notificationService);
-
-        // Step 6: Create MainWindow and set DataContext
-        var mainWindow = new MainWindow();
-        mainWindow.DataContext = viewModel;
-        MainWindow = mainWindow;
-        viewModel.ApplyCurrentTheme();
-
-        // Step 7: Start BLE scanner
-        _bleScanner.Start();
-
-        // Step 8: Start Proximity Monitor (with grace period before activating monitoring)
-        _proximityMonitor.Start();
-
-        // Step 9: Initialize TrayManager with TaskbarIcon, display tray icon, and hide Main_Window
-        _taskbarIcon = new TaskbarIcon();
-        // Use the application's embedded icon for the tray
-        try
-        {
-            var exePath = Environment.ProcessPath;
-            if (!string.IsNullOrEmpty(exePath))
+            _windowBehaviorManager = new WindowBehaviorManager(trayManager);
+            mainWindow.AttachWindowBehavior(_windowBehaviorManager);
+            trayManager.SetWindowBehaviorManager(_windowBehaviorManager);
+            _taskbarIcon = new TaskbarIcon { ToolTipText = "BLE Proximity" };
+            try
             {
-                _taskbarIcon.Icon = System.Drawing.Icon.ExtractAssociatedIcon(exePath);
+                if (Environment.ProcessPath is { } path)
+                    _taskbarIcon.Icon = System.Drawing.Icon.ExtractAssociatedIcon(path);
             }
-        }
-        catch { }
-        _taskbarIcon.ToolTipText = "BLE Proximity";
-        trayManager.Initialize(_taskbarIcon);
-
-        // Step 10: Wire WindowBehaviorManager
-        _windowBehaviorManager = new WindowBehaviorManager(trayManager, _bleScanner);
-        mainWindow.AttachWindowBehavior(_windowBehaviorManager);
-        trayManager.SetWindowBehaviorManager(_windowBehaviorManager);
-
-        // Step 11: Start SingleInstanceManager listening for restore messages
-        _singleInstanceManager.StartListening(() =>
-        {
-            // Marshal to UI thread to restore the window
-            Dispatcher.InvokeAsync(() =>
+            catch (Exception ex)
             {
-                _windowBehaviorManager?.RestoreFromTray();
-            });
-        });
-        
-        WriteStartupDebugLog("Startup completed successfully!");
+                WriteStartupDebugLog($"Cannot load tray icon: {ex.Message}");
+            }
+            trayManager.Initialize(_taskbarIcon);
+
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            SystemEvents.SessionSwitch += OnSessionSwitch;
+            _systemEventsSubscribed = true;
+            _viewModel.Start();
+            _singleInstanceManager.StartListening(() =>
+                Dispatcher.InvokeAsync(() => _windowBehaviorManager?.RestoreFromTray()));
+            WriteStartupDebugLog("Startup completed.");
         }
         catch (Exception ex)
         {
@@ -177,34 +92,39 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
-        // Shutdown sequence: stop scanner, dispose services, remove tray icon, terminate
-
-        // Dispose SingleInstanceManager (releases mutex and stops pipe listener)
-        _singleInstanceManager?.Dispose();
-        _singleInstanceManager = null;
-
-        // Stop BLE scanner and dispose
-        _bleScanner?.Stop();
-        _bleScanner?.Dispose();
-        _bleScanner = null;
-
-        // Stop and dispose proximity monitor
-        _proximityMonitor?.Stop();
-        if (_proximityMonitor is IDisposable disposableMonitor)
+        if (_systemEventsSubscribed)
         {
-            disposableMonitor.Dispose();
+            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            SystemEvents.SessionSwitch -= OnSessionSwitch;
         }
-        _proximityMonitor = null;
-
-        // Detach window behavior manager
+        _viewModel?.Dispose();
+        _bleScanner?.Dispose();
         _windowBehaviorManager?.Detach();
-        _windowBehaviorManager = null;
-
-        // Remove tray icon
         _taskbarIcon?.Dispose();
-        _taskbarIcon = null;
-
+        _singleInstanceManager?.Dispose();
         base.OnExit(e);
+    }
+
+    private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode is not (PowerModes.Suspend or PowerModes.Resume))
+            return;
+        Dispatcher.InvokeAsync(() =>
+        {
+            _sleeping = e.Mode == PowerModes.Suspend;
+            _viewModel?.SetSystemSuspended(_sleeping || _sessionLocked, "System suspended.");
+        }, DispatcherPriority.Send);
+    }
+
+    private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
+    {
+        if (e.Reason is not (SessionSwitchReason.SessionLock or SessionSwitchReason.SessionUnlock))
+            return;
+        Dispatcher.InvokeAsync(() =>
+        {
+            _sessionLocked = e.Reason == SessionSwitchReason.SessionLock;
+            _viewModel?.SetSystemSuspended(_sleeping || _sessionLocked, "Windows session locked.");
+        }, DispatcherPriority.Send);
     }
 
     private void WriteStartupDebugLog(string message)

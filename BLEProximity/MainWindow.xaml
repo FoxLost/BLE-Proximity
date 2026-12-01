@@ -314,6 +314,11 @@
                     <TextBlock Text="Made with Free Time and Free Will by FoxLost"
                                Style="{StaticResource MutedTextStyle}"
                                Margin="0,4,0,0"/>
+                    <TextBlock Text="{Binding ValidationError}"
+                               Foreground="{DynamicResource DangerTextBrush}"
+                               TextWrapping="Wrap"
+                               Margin="0,4,0,0"
+                               Visibility="{Binding ValidationError, Converter={StaticResource NullToVisibilityConverter}}"/>
                 </StackPanel>
 
                 <WrapPanel Grid.Column="1"
@@ -432,6 +437,9 @@
                                     <MenuItem Header="Rename Device"
                                               Command="{Binding RenameTrustedDeviceCommand}"
                                               CommandParameter="{Binding PlacementTarget.SelectedItem, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
+                                    <MenuItem Header="Use as Single-Device Target"
+                                              Command="{Binding SelectSingleTargetCommand}"
+                                              CommandParameter="{Binding PlacementTarget.SelectedItem, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
                                     <Separator/>
                                     <MenuItem Header="Remove Device"
                                               Command="{Binding RemoveTrustedDeviceCommand}"
@@ -461,7 +469,7 @@
                                         <ColumnDefinition Width="64"/>
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Text="In range" VerticalAlignment="Center"/>
-                                    <Slider Grid.Column="1" Minimum="-90" Maximum="-50" Value="{Binding InRangeThreshold}" TickFrequency="5" IsSnapToTickEnabled="True"/>
+                                    <Slider Grid.Column="1" Minimum="-90" Maximum="-50" Value="{Binding InRangeThreshold}" TickFrequency="1" IsSnapToTickEnabled="True"/>
                                     <TextBlock Grid.Column="2" VerticalAlignment="Center" Margin="8,0,0,0" Text="{Binding InRangeThreshold, StringFormat={}{0} dBm}"/>
                                 </Grid>
 
@@ -472,7 +480,7 @@
                                         <ColumnDefinition Width="64"/>
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Text="Out range" VerticalAlignment="Center"/>
-                                    <Slider Grid.Column="1" Minimum="-95" Maximum="-55" Value="{Binding OutOfRangeThreshold}" TickFrequency="5" IsSnapToTickEnabled="True"/>
+                                    <Slider Grid.Column="1" Minimum="-95" Maximum="-55" Value="{Binding OutOfRangeThreshold}" TickFrequency="1" IsSnapToTickEnabled="True"/>
                                     <TextBlock Grid.Column="2" VerticalAlignment="Center" Margin="8,0,0,0" Text="{Binding OutOfRangeThreshold, StringFormat={}{0} dBm}"/>
                                 </Grid>
 
@@ -487,24 +495,30 @@
                                     <TextBlock Grid.Column="2" VerticalAlignment="Center" Margin="8,0,0,0" Text="{Binding RssiAlpha, StringFormat={}{0:F2}}"/>
                                 </Grid>
 
-                                <UniformGrid Columns="3" Margin="0,4,0,14">
-                                    <StackPanel Margin="0,0,8,0">
+                                <UniformGrid Columns="2" Margin="0,4,0,14">
+                                    <StackPanel Margin="0,0,6,8">
                                         <TextBlock Text="Timeout seconds" Style="{StaticResource MutedTextStyle}" Margin="0,0,0,4"/>
                                         <TextBox Text="{Binding OutOfRangeTimeoutSec, UpdateSourceTrigger=PropertyChanged}"/>
                                     </StackPanel>
-                                    <StackPanel Margin="4,0,4,0">
+                                    <StackPanel Margin="6,0,0,8">
                                         <TextBlock Text="Grace seconds" Style="{StaticResource MutedTextStyle}" Margin="0,0,0,4"/>
                                         <TextBox Text="{Binding GracePeriodSec, UpdateSourceTrigger=PropertyChanged}"/>
                                     </StackPanel>
-                                    <StackPanel Margin="8,0,0,0">
-                                        <TextBlock Text="Watchdog seconds" Style="{StaticResource MutedTextStyle}" Margin="0,0,0,4"/>
+                                    <StackPanel Margin="0,0,6,0">
+                                        <TextBlock Text="Missing beacon (s)" Style="{StaticResource MutedTextStyle}" Margin="0,0,0,4"/>
                                         <TextBox Text="{Binding MissingBeaconGraceSec, UpdateSourceTrigger=PropertyChanged}"/>
+                                    </StackPanel>
+                                    <StackPanel Margin="6,0,0,0">
+                                        <TextBlock Text="Countdown (s)" Style="{StaticResource MutedTextStyle}" Margin="0,0,0,4"/>
+                                        <TextBox Text="{Binding CountdownSec, UpdateSourceTrigger=PropertyChanged}"/>
                                     </StackPanel>
                                 </UniformGrid>
 
                                 <Border Background="{DynamicResource SubtleBackgroundBrush}" BorderBrush="{DynamicResource PanelBorderBrush}" BorderThickness="1" CornerRadius="8" Padding="10">
                                     <StackPanel>
                                         <CheckBox Content="Multi-device mode" IsChecked="{Binding UseMultiDevice}" Margin="0,0,0,8" Command="{Binding ToggleMultiDeviceCommand}"/>
+                                        <TextBlock Text="{Binding SingleTargetName, StringFormat='Single-device target: {0}'}"
+                                                   Style="{StaticResource MutedTextStyle}" TextWrapping="Wrap" Margin="0,0,0,8"/>
                                         <CheckBox Content="Start with Windows" IsChecked="{Binding StartWithWindows}" Margin="0,0,0,8" Command="{Binding ToggleStartupCommand}"/>
                                         <CheckBox Content="Dark mode" IsChecked="{Binding IsDarkMode}"/>
                                     </StackPanel>
@@ -521,18 +535,35 @@
                                 <TextBlock Text="Preset" Style="{StaticResource MutedTextStyle}" Margin="0,0,0,4"/>
                                 <ComboBox ItemsSource="{Binding AvailablePresets}" SelectedItem="{Binding CommandPreset}" Margin="0,0,0,10"/>
 
-                                <TextBlock Text="Executable" Style="{StaticResource MutedTextStyle}" Margin="0,0,0,4"/>
-                                <TextBox Text="{Binding ExecutablePath, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10"/>
+                                <StackPanel IsEnabled="{Binding IsCustomCommand}">
+                                    <TextBlock Text="Executable" Style="{StaticResource MutedTextStyle}" Margin="0,0,0,4"/>
+                                    <TextBox Text="{Binding ExecutablePath, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10"/>
 
-                                <TextBlock Text="Arguments" Style="{StaticResource MutedTextStyle}" Margin="0,0,0,4"/>
-                                <TextBox Text="{Binding Arguments, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12"/>
+                                    <TextBlock Text="Arguments" Style="{StaticResource MutedTextStyle}" Margin="0,0,0,4"/>
+                                    <TextBox Text="{Binding Arguments, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12"/>
+                                </StackPanel>
 
-                                <TextBlock Text="{Binding ValidationError}"
-                                           Foreground="{DynamicResource DangerTextBrush}"
-                                           TextWrapping="Wrap"
-                                           Margin="0,0,0,10"
-                                           Visibility="{Binding ValidationError, Converter={StaticResource NullToVisibilityConverter}, FallbackValue=Collapsed}"/>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </TabItem>
 
+                    <TabItem Header="Calibration">
+                        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,12,8,0">
+                            <StackPanel>
+                                <TextBlock Text="Calibrate RSSI" Style="{StaticResource SectionTitleStyle}" Margin="0,0,0,8"/>
+                                <TextBlock Text="{Binding SingleTargetName, StringFormat='Calibrating: {0}'}" TextWrapping="Wrap" Margin="0,0,0,8"/>
+                                <TextBlock Text="Record while sitting at your computer, then record at the distance where the action should trigger."
+                                           Style="{StaticResource MutedTextStyle}" TextWrapping="Wrap" Margin="0,0,0,8"/>
+                                <CheckBox Content="Simulation (do not run any commands)"
+                                          IsChecked="{Binding SimulationMode}" Margin="0,0,0,8"/>
+                                <TextBlock Text="Recording enables simulation for this session. Disable it manually to resume live actions."
+                                           Style="{StaticResource MutedTextStyle}" TextWrapping="Wrap" Margin="0,0,0,10"/>
+                                <WrapPanel Margin="0,0,0,10">
+                                    <Button Content="Record Near" Command="{Binding RecordNearCommand}" Margin="0,0,8,6"/>
+                                    <Button Content="Record Far" Command="{Binding RecordFarCommand}" Margin="0,0,8,6"/>
+                                    <Button Content="Use Recommendation" Command="{Binding UseRecommendedThresholdsCommand}" Margin="0,0,0,6"/>
+                                </WrapPanel>
+                                <TextBlock Text="{Binding CalibrationStatus}" TextWrapping="Wrap"/>
                             </StackPanel>
                         </ScrollViewer>
                     </TabItem>

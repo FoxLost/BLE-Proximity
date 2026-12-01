@@ -1,8 +1,5 @@
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Media.Imaging;
-using System.Windows.Threading;
-using BLEProximity.Models;
 using Hardcodet.Wpf.TaskbarNotification;
 
 namespace BLEProximity.Services;
@@ -10,19 +7,18 @@ namespace BLEProximity.Services;
 public class TrayManager : ITrayManager
 {
     private TaskbarIcon? _taskbarIcon;
-    private DispatcherTimer? _refreshTimer;
     private WindowBehaviorManager? _windowBehaviorManager;
+    private MenuItem? _adapterItem;
+    private MenuItem? _decisionItem;
+    private MenuItem? _deviceItem;
+    private MenuItem? _cancellationItem;
+    private MenuItem? _pauseItem;
 
-    private ProximityState _currentState = ProximityState.Cancelled;
-    private string? _deviceName;
-    private double? _rssi;
+    private string _adapter = "Unknown";
+    private string _decision = "Starting";
+    private string _device = "No beacon seen";
+    private string _cancellation = "None";
     private bool _isExecutionPaused;
-
-    private double _lastWindowTop;
-    private double _lastWindowLeft;
-    private double _lastWindowWidth;
-    private double _lastWindowHeight;
-    private WindowState _lastWindowState = WindowState.Normal;
 
     public event EventHandler<bool>? ExecutionPauseChanged;
     public event EventHandler? ExitRequested;
@@ -31,45 +27,30 @@ public class TrayManager : ITrayManager
     {
         _taskbarIcon = taskbarIcon ?? throw new ArgumentNullException(nameof(taskbarIcon));
 
-        // Hide Main_Window on start
+        // The window has not been presented yet, so hiding it here must not
+        // capture or restore its uninitialized startup placement.
         var mainWindow = Application.Current.MainWindow;
         if (mainWindow != null)
         {
-            SaveWindowPosition(mainWindow);
             mainWindow.ShowInTaskbar = false;
             mainWindow.Hide();
         }
 
-        // Set initial tooltip
-        UpdateTooltip();
-
-        // Build initial context menu
         BuildContextMenu();
-
-        // Set initial icon
-        UpdateIcon();
+        UpdateDiagnosticsLabels();
 
         // Wire up left-click to restore window
         _taskbarIcon.TrayLeftMouseDown += OnTrayLeftMouseDown;
-
-        // Tooltip can refresh quickly; context menu is rebuilt only on actual state changes.
-        _refreshTimer = new DispatcherTimer
-        {
-            Interval = TimeSpan.FromSeconds(1)
-        };
-        _refreshTimer.Tick += OnRefreshTimerTick;
-        _refreshTimer.Start();
     }
 
-    public void UpdateState(ProximityState state, string? deviceName, double? rssi)
+    public void UpdateDiagnostics(string adapter, string decision, string device, string cancellation)
     {
-        _currentState = state;
-        _deviceName = deviceName;
-        _rssi = rssi;
+        _adapter = Normalize(adapter, "Unknown");
+        _decision = Normalize(decision, "Waiting");
+        _device = Normalize(device, "No beacon seen");
+        _cancellation = Normalize(cancellation, "None");
 
-        UpdateTooltip();
-        BuildContextMenu();
-        UpdateIcon();
+        UpdateDiagnosticsLabels();
     }
 
     public void SetExecutionPaused(bool isPaused)
@@ -78,8 +59,9 @@ public class TrayManager : ITrayManager
             return;
 
         _isExecutionPaused = isPaused;
-        UpdateTooltip();
-        BuildContextMenu();
+        UpdateDiagnosticsLabels();
+        if (_pauseItem != null)
+            _pauseItem.IsChecked = isPaused;
     }
 
     public void ShowBalloonTip(string title, string message)
@@ -88,36 +70,36 @@ public class TrayManager : ITrayManager
     }
 
     /// <summary>
-    /// Sets the WindowBehaviorManager to delegate window restore/exit operations.
-    /// When set, tray left-click, Open Settings, and Exit will use the manager.
+    /// Sets the WindowBehaviorManager used to restore the settings window.
     /// </summary>
     public void SetWindowBehaviorManager(WindowBehaviorManager windowBehaviorManager)
     {
         _windowBehaviorManager = windowBehaviorManager;
     }
 
-    private void OnRefreshTimerTick(object? sender, EventArgs e)
+    private void UpdateDiagnosticsLabels()
     {
-        UpdateTooltip();
+        if (_taskbarIcon == null)
+            return;
+
+        if (_adapterItem != null)
+            _adapterItem.Header = $"Adapter: {_adapter}";
+        if (_decisionItem != null)
+            _decisionItem.Header = $"Monitoring: {_decision}";
+        if (_deviceItem != null)
+            _deviceItem.Header = $"Beacon: {_device}";
+        if (_cancellationItem != null)
+            _cancellationItem.Header = $"Cancellation: {_cancellation}";
+
+        var pauseText = _isExecutionPaused ? " | Paused" : string.Empty;
+        _taskbarIcon.ToolTipText = TruncateTooltip($"BLE Proximity | {_decision}{pauseText}");
     }
 
-    private void UpdateTooltip()
-    {
-        if (_taskbarIcon == null) return;
+    private static string Normalize(string value, string fallback) =>
+        string.IsNullOrWhiteSpace(value) ? fallback : value.Trim();
 
-        if (string.IsNullOrEmpty(_deviceName))
-        {
-            _taskbarIcon.ToolTipText = _isExecutionPaused
-                ? "BLE Proximity - Paused, no device configured"
-                : "BLE Proximity - No device configured";
-        }
-        else
-        {
-            var rssiText = _rssi.HasValue ? $"{_rssi.Value:F0}" : "N/A";
-            var pauseText = _isExecutionPaused ? " | Execution paused" : string.Empty;
-            _taskbarIcon.ToolTipText = $"BLE Proximity - Monitoring: {_deviceName} | RSSI: {rssiText} dBm{pauseText}";
-        }
-    }
+    private static string TruncateTooltip(string value) =>
+        value.Length <= 63 ? value : value[..60] + "...";
 
     private void BuildContextMenu()
     {
@@ -134,38 +116,29 @@ public class TrayManager : ITrayManager
         };
         contextMenu.Items.Add(headerItem);
 
-        // Device name with RSSI
-        if (!string.IsNullOrEmpty(_deviceName))
-        {
-            var rssiText = _rssi.HasValue ? $"{_rssi.Value:F0}" : "N/A";
-            var deviceItem = new MenuItem
-            {
-                Header = $"{_deviceName}: {rssiText} dBm",
-                IsEnabled = false
-            };
-            contextMenu.Items.Add(deviceItem);
-        }
+        _adapterItem = CreateDiagnosticItem($"Adapter: {_adapter}");
+        contextMenu.Items.Add(_adapterItem);
 
-        // Proximity state
-        var stateText = GetProximityStateText();
-        var stateItem = new MenuItem
-        {
-            Header = stateText,
-            IsEnabled = false
-        };
-        contextMenu.Items.Add(stateItem);
+        _decisionItem = CreateDiagnosticItem($"Monitoring: {_decision}");
+        contextMenu.Items.Add(_decisionItem);
+
+        _deviceItem = CreateDiagnosticItem($"Beacon: {_device}");
+        contextMenu.Items.Add(_deviceItem);
+
+        _cancellationItem = CreateDiagnosticItem($"Cancellation: {_cancellation}");
+        contextMenu.Items.Add(_cancellationItem);
 
         // Separator
         contextMenu.Items.Add(new Separator());
 
-        var pauseItem = new MenuItem
+        _pauseItem = new MenuItem
         {
             Header = "Pause Execution",
             IsCheckable = true,
             IsChecked = _isExecutionPaused
         };
-        pauseItem.Click += OnPauseExecutionClick;
-        contextMenu.Items.Add(pauseItem);
+        _pauseItem.Click += OnPauseExecutionClick;
+        contextMenu.Items.Add(_pauseItem);
 
         // "Open Settings"
         var openSettingsItem = new MenuItem { Header = "Open Settings" };
@@ -183,55 +156,11 @@ public class TrayManager : ITrayManager
         _taskbarIcon.ContextMenu = contextMenu;
     }
 
-    private string GetProximityStateText()
+    private static MenuItem CreateDiagnosticItem(string header) => new()
     {
-        if (string.IsNullOrEmpty(_deviceName))
-        {
-            return "No Device";
-        }
-
-        return _currentState switch
-        {
-            ProximityState.InRange => "In Range",
-            ProximityState.OutOfRangePending => "Out of Range Pending",
-            ProximityState.Countdown => "Countdown",
-            ProximityState.Executing => "Executing",
-            ProximityState.OutOfRangeLatched => "Out of Range - Action Triggered",
-            ProximityState.Cancelled => "No Device",
-            _ => "No Device"
-        };
-    }
-
-    private void UpdateIcon()
-    {
-        // Icon is set once at initialization from the exe's embedded icon.
-        // State-based icon switching is disabled since pack:// resource icons
-        // are placeholder files. The tooltip and context menu show the current state.
-    }
-
-    private Uri? GetIconUri()
-    {
-        if (string.IsNullOrEmpty(_deviceName))
-        {
-            return CreatePackUri("lock_gray.ico");
-        }
-
-        return _currentState switch
-        {
-            ProximityState.InRange => CreatePackUri("lock_green.ico"),
-            ProximityState.OutOfRangePending => CreatePackUri("lock_yellow.ico"),
-            ProximityState.Countdown => CreatePackUri("lock_red.ico"),
-            ProximityState.Executing => CreatePackUri("lock_red.ico"),
-            ProximityState.OutOfRangeLatched => CreatePackUri("lock_red.ico"),
-            ProximityState.Cancelled => CreatePackUri("lock_gray.ico"),
-            _ => CreatePackUri("lock_gray.ico")
-        };
-    }
-
-    private static Uri CreatePackUri(string iconFileName)
-    {
-        return new Uri($"pack://application:,,,/Resources/{iconFileName}", UriKind.Absolute);
-    }
+        Header = header,
+        IsEnabled = false
+    };
 
     private void OnTrayLeftMouseDown(object sender, RoutedEventArgs e)
     {
@@ -268,18 +197,6 @@ public class TrayManager : ITrayManager
     {
         ExitRequested?.Invoke(this, EventArgs.Empty);
 
-        if (_windowBehaviorManager != null)
-        {
-            _refreshTimer?.Stop();
-            _taskbarIcon?.Dispose();
-            _windowBehaviorManager.ExitApplication();
-        }
-        else
-        {
-            _refreshTimer?.Stop();
-            _taskbarIcon?.Dispose();
-            Application.Current.Shutdown();
-        }
     }
 
     private void RestoreMainWindow()
@@ -287,28 +204,11 @@ public class TrayManager : ITrayManager
         var mainWindow = Application.Current.MainWindow;
         if (mainWindow == null) return;
 
-        // Restore previous position and size
-        mainWindow.Left = _lastWindowLeft;
-        mainWindow.Top = _lastWindowTop;
-        mainWindow.Width = _lastWindowWidth;
-        mainWindow.Height = _lastWindowHeight;
         mainWindow.ShowInTaskbar = true;
         mainWindow.Show();
-        mainWindow.WindowState = _lastWindowState == WindowState.Minimized
-            ? WindowState.Normal
-            : _lastWindowState;
+        if (mainWindow.WindowState == WindowState.Minimized)
+            mainWindow.WindowState = WindowState.Normal;
         mainWindow.Activate();
     }
 
-    private void SaveWindowPosition(Window window)
-    {
-        if (window.WindowState != WindowState.Minimized)
-        {
-            _lastWindowTop = window.Top;
-            _lastWindowLeft = window.Left;
-            _lastWindowWidth = window.Width;
-            _lastWindowHeight = window.Height;
-            _lastWindowState = window.WindowState;
-        }
-    }
 }

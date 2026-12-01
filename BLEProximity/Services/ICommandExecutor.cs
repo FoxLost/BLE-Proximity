@@ -12,5 +12,9 @@ public class DeviceContext
 
 public interface ICommandExecutor
 {
-    Task ExecuteAsync(CommandConfig config, DeviceContext context);
+    Task<CommandExecutionResult> ExecuteAsync(
+        string preset,
+        CommandConfig config,
+        DeviceContext context,
+        CancellationToken cancellationToken);
 }

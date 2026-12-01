@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace BLEProximity.Services;
 
 /// <summary>
@@ -6,19 +8,30 @@ namespace BLEProximity.Services;
 /// </summary>
 public class RssiSmoother : IRssiSmoother
 {
-    private readonly Dictionary<ulong, double> _smoothedValues = new();
-    private readonly Dictionary<ulong, DateTime> _lastSeenTimestamps = new();
+    private readonly Dictionary<ulong, Reading> _readings = new();
+    private readonly object _gate = new();
+    private const int MaximumTrackedDevices = 512;
 
     private double _alpha = 0.3;
     private TimeSpan _outOfRangeTimeout = TimeSpan.FromSeconds(10);
+
+    private readonly record struct Reading(double Value, long Timestamp);
 
     /// <summary>
     /// Gets or sets the EMA alpha parameter, clamped to [0.1, 0.5].
     /// </summary>
     public double Alpha
     {
-        get => _alpha;
-        set => _alpha = Math.Clamp(value, 0.1, 0.5);
+        get
+        {
+            lock (_gate)
+                return _alpha;
+        }
+        set
+        {
+            lock (_gate)
+                _alpha = Math.Clamp(value, 0.1, 0.5);
+        }
     }
 
     /// <summary>
@@ -28,8 +41,16 @@ public class RssiSmoother : IRssiSmoother
     /// </summary>
     public TimeSpan OutOfRangeTimeout
     {
-        get => _outOfRangeTimeout;
-        set => _outOfRangeTimeout = value;
+        get
+        {
+            lock (_gate)
+                return _outOfRangeTimeout;
+        }
+        set
+        {
+            lock (_gate)
+                _outOfRangeTimeout = value;
+        }
     }
 
     /// <summary>
@@ -41,48 +62,42 @@ public class RssiSmoother : IRssiSmoother
     /// <returns>The smoothed RSSI value.</returns>
     public double Smooth(ulong bluetoothAddress, double rawRssi)
     {
-        // Discard invalid RSSI values (0 or positive are not valid dBm signal readings)
-        if (rawRssi >= 0)
+        lock (_gate)
         {
-            // If we have a previous smoothed value, return it unchanged
-            if (_smoothedValues.TryGetValue(bluetoothAddress, out double existing))
+            // Preserve the established contract for callers that use the
+            // smoother directly. The scanner rejects invalid samples before
+            // calling this method, so they are never emitted as fresh data.
+            if (rawRssi >= 0)
             {
-                return existing;
+                if (_readings.TryGetValue(bluetoothAddress, out var existing))
+                    return existing.Value;
+                throw new ArgumentException(
+                    "Invalid RSSI value. Expected a negative dBm value.", nameof(rawRssi));
             }
 
-            // No previous value exists; discard this reading
-            throw new ArgumentException(
-                "Invalid RSSI value. Expected a negative dBm value.", nameof(rawRssi));
-        }
-
-        var now = DateTime.UtcNow;
-
-        // Check if device should be reset due to OutOfRangeTimeout expiry
-        if (_lastSeenTimestamps.TryGetValue(bluetoothAddress, out DateTime lastSeen))
-        {
-            if (now - lastSeen > _outOfRangeTimeout)
+            var now = Stopwatch.GetTimestamp();
+            var exists = _readings.TryGetValue(bluetoothAddress, out var previous);
+            if (!exists && _readings.Count >= MaximumTrackedDevices)
             {
-                // Device reappeared after timeout - reset its smoothing state
-                _smoothedValues.Remove(bluetoothAddress);
+                // Prefer an aged entry without allocating or sorting the table.
+                var oldestAddress = 0UL;
+                var oldest = long.MaxValue;
+                foreach (var (address, reading) in _readings)
+                {
+                    if (reading.Timestamp >= oldest)
+                        continue;
+                    oldest = reading.Timestamp;
+                    oldestAddress = address;
+                }
+                _readings.Remove(oldestAddress);
             }
+
+            var result = exists && Stopwatch.GetElapsedTime(previous.Timestamp, now) <= _outOfRangeTimeout
+                ? _alpha * rawRssi + (1 - _alpha) * previous.Value
+                : rawRssi;
+            _readings[bluetoothAddress] = new(result, now);
+            return result;
         }
-
-        // Update last seen timestamp
-        _lastSeenTimestamps[bluetoothAddress] = now;
-
-        // First valid reading initializes directly
-        if (!_smoothedValues.ContainsKey(bluetoothAddress))
-        {
-            _smoothedValues[bluetoothAddress] = rawRssi;
-            return rawRssi;
-        }
-
-        // Apply EMA formula: SmoothedRSSI = alpha * NewRSSI + (1 - alpha) * PreviousSmoothedRSSI
-        double previous = _smoothedValues[bluetoothAddress];
-        double smoothed = _alpha * rawRssi + (1 - _alpha) * previous;
-        _smoothedValues[bluetoothAddress] = smoothed;
-
-        return smoothed;
     }
 
     /// <summary>
@@ -91,8 +106,10 @@ public class RssiSmoother : IRssiSmoother
     /// <param name="bluetoothAddress">The device's Bluetooth address.</param>
     public void Reset(ulong bluetoothAddress)
     {
-        _smoothedValues.Remove(bluetoothAddress);
-        _lastSeenTimestamps.Remove(bluetoothAddress);
+        lock (_gate)
+        {
+            _readings.Remove(bluetoothAddress);
+        }
     }
 
     /// <summary>
@@ -100,7 +117,9 @@ public class RssiSmoother : IRssiSmoother
     /// </summary>
     public void ResetAll()
     {
-        _smoothedValues.Clear();
-        _lastSeenTimestamps.Clear();
+        lock (_gate)
+        {
+            _readings.Clear();
+        }
     }
 }

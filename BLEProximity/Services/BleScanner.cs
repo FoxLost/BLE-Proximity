@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
+using System.Globalization;
 using System.Text;
 using System.Windows.Threading;
 using BLEProximity.Helpers;
@@ -11,254 +12,348 @@ using Windows.Storage.Streams;
 
 namespace BLEProximity.Services;
 
-/// <summary>
-/// Implements passive BLE advertisement scanning using BluetoothLEAdvertisementWatcher.
-/// Maintains an observable collection of scanned devices with deduplication,
-/// RSSI smoothing, and stale device cleanup.
-/// </summary>
-public class BleScanner : IBleScanner
+public sealed class BleScanner : IBleScanner
 {
+    private static readonly TimeSpan BatchInterval = TimeSpan.FromMilliseconds(200);
+    private static readonly TimeSpan CleanupInterval = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan StaleDeviceThreshold = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan RetryInterval = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan UnknownNameTtl = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan NameCacheTtl = TimeSpan.FromMinutes(30);
+    private const int MaximumNameCacheEntries = 512;
+    private const int MaximumPendingLookups = 512;
+
     private readonly IRssiSmoother _rssiSmoother;
-    private readonly INotificationService _notificationService;
     private readonly Dispatcher _dispatcher;
+    private readonly object _gate = new();
+    private readonly ScannedDeviceBatch _deviceBatch;
+    private readonly SemaphoreSlim _nameLookupSlots = new(4, 4);
+    private readonly ConcurrentDictionary<ulong, byte> _pendingNameResolutions = new();
+    private readonly ConcurrentDictionary<ulong, NameCacheEntry> _resolvedNames = new();
 
     private BluetoothLEAdvertisementWatcher? _watcher;
+    private DispatcherTimer? _batchTimer;
     private DispatcherTimer? _cleanupTimer;
     private DispatcherTimer? _discoveryTimer;
+    private DispatcherTimer? _retryTimer;
+    private Dictionary<ulong, string> _trustedDeviceNames = new();
+    private DateTime _discoveryDeadlineUtc;
+    private long _session;
+    private int _isScanning;
+    private int _isDiscoveryActive;
+    private bool _shouldRun;
     private bool _disposed;
-    private bool _isDiscoveryActive;
-    private readonly object _trustedDevicesLock = new();
-    private Dictionary<string, string> _trustedDeviceNamesByMac = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<ulong, byte> _pendingNameResolutions = new();
 
-    private static readonly TimeSpan StaleDeviceThreshold = TimeSpan.FromSeconds(60);
-    private static readonly TimeSpan CleanupInterval = TimeSpan.FromSeconds(60);
-
-    // Cache resolved device names to avoid repeated lookups
-    private readonly ConcurrentDictionary<ulong, string> _resolvedNames = new();
-
-    public ObservableCollection<ScannedDevice> ScannedDevices { get; } = new();
-
-    public bool IsScanning { get; private set; }
-
-    public bool IsDiscoveryActive => _isDiscoveryActive;
-
-    public event EventHandler<BleAdvertisementReceivedEventArgs>? AdvertisementReceived;
-
-    public BleScanner(IRssiSmoother rssiSmoother, INotificationService notificationService, Dispatcher dispatcher)
+    public BleScanner(
+        IRssiSmoother rssiSmoother,
+        Dispatcher dispatcher)
     {
         _rssiSmoother = rssiSmoother ?? throw new ArgumentNullException(nameof(rssiSmoother));
-        _notificationService = notificationService ?? throw new ArgumentNullException(nameof(notificationService));
         _dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
+        _deviceBatch = new ScannedDeviceBatch(ScannedDevices);
     }
+
+    public ObservableCollection<ScannedDevice> ScannedDevices { get; } = new();
+    public bool IsScanning => Volatile.Read(ref _isScanning) != 0;
+    public bool IsDiscoveryActive => Volatile.Read(ref _isDiscoveryActive) != 0;
+
+    public event EventHandler<BleAdvertisementReceivedEventArgs>? AdvertisementReceived;
+    public event EventHandler? ScanningStateChanged;
+    public event EventHandler? DevicesChanged;
 
     public void Start()
     {
-        if (_disposed)
-            throw new ObjectDisposedException(nameof(BleScanner));
+        ThrowIfDisposed();
+        lock (_gate)
+            _shouldRun = true;
 
-        if (IsScanning)
-            return;
-
-        try
-        {
-            _watcher = new BluetoothLEAdvertisementWatcher
-            {
-                ScanningMode = BluetoothLEScanningMode.Passive
-            };
-
-            _watcher.Received += OnAdvertisementReceived;
-            _watcher.Stopped += OnWatcherStopped;
-
-            _watcher.Start();
-            IsScanning = true;
-
-            // Start the stale device cleanup timer
-            _cleanupTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher)
-            {
-                Interval = CleanupInterval
-            };
-            _cleanupTimer.Tick += OnCleanupTimerTick;
-            _cleanupTimer.Start();
-        }
-        catch (Exception ex) when (
-            ex is PlatformNotSupportedException ||
-            ex is System.Runtime.InteropServices.COMException)
-        {
-            // BLE adapter unavailable or watcher start failure: display error, disable scanning
-            IsScanning = false;
-            _notificationService.ShowError(
-                "Bluetooth hardware is not available. BLE scanning has been disabled.",
-                "BLE Scanner Error");
-        }
+        RunOnDispatcher(StartCore);
     }
 
     public void Stop()
     {
-        if (!IsScanning)
-            return;
-
-        _cleanupTimer?.Stop();
-        _cleanupTimer = null;
-        StopDiscovery();
-
-        if (_watcher != null)
+        lock (_gate)
         {
-            _watcher.Received -= OnAdvertisementReceived;
-            _watcher.Stopped -= OnWatcherStopped;
-            _watcher.Stop();
-            _watcher = null;
+            _shouldRun = false;
+            _session++;
+            _discoveryDeadlineUtc = default;
         }
 
-        IsScanning = false;
-    }
-
-    public void Dispose()
-    {
-        if (_disposed)
-            return;
-
-        _disposed = true;
-        Stop();
-        ScannedDevices.Clear();
+        SetScanning(false);
+        SetDiscoveryActive(false);
+        _rssiSmoother.ResetAll();
+        _deviceBatch.DiscardPending();
+        RunOnDispatcher(StopCore);
     }
 
     public void StartDiscovery(TimeSpan duration)
     {
-        if (_disposed)
-            throw new ObjectDisposedException(nameof(BleScanner));
+        ThrowIfDisposed();
+        if (duration <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(duration));
 
-        if (!IsScanning)
-            Start();
-
-        _dispatcher.InvokeAsync(RemoveUntrustedDevices);
-
-        _isDiscoveryActive = true;
-
-        _discoveryTimer?.Stop();
-        _discoveryTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher)
+        lock (_gate)
         {
-            Interval = duration
-        };
-        _discoveryTimer.Tick += (_, _) => StopDiscovery();
-        _discoveryTimer.Start();
+            _shouldRun = true;
+            _discoveryDeadlineUtc = DateTime.UtcNow + duration;
+        }
+
+        RunOnDispatcher(() =>
+        {
+            StartCore();
+            ConfigureDiscoveryTimer();
+            SetDiscoveryActive(IsScanning);
+        });
     }
 
     public void StopDiscovery()
     {
-        _isDiscoveryActive = false;
-        _discoveryTimer?.Stop();
-        _discoveryTimer = null;
+        lock (_gate)
+            _discoveryDeadlineUtc = default;
+        SetDiscoveryActive(false);
+        RunOnDispatcher(() =>
+        {
+            _discoveryTimer?.Stop();
+            _discoveryTimer = null;
+        });
     }
 
     public void SetTrustedDevices(IEnumerable<TrustedDevice> trustedDevices)
     {
-        var namesByMac = trustedDevices
-            .Where(device => !string.IsNullOrWhiteSpace(device.MacAddress))
-            .GroupBy(device => device.MacAddress.Trim(), StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(
-                group => group.Key,
-                group => string.IsNullOrWhiteSpace(group.First().Name) ? group.Key : group.First().Name,
-                StringComparer.OrdinalIgnoreCase);
-
-        lock (_trustedDevicesLock)
+        ArgumentNullException.ThrowIfNull(trustedDevices);
+        var names = new Dictionary<ulong, string>();
+        foreach (var device in trustedDevices)
         {
-            _trustedDeviceNamesByMac = namesByMac;
+            if (!TryParseBluetoothAddress(device.MacAddress, out var address) || names.ContainsKey(address))
+                continue;
+            names[address] = string.IsNullOrWhiteSpace(device.Name)
+                ? BluetoothAddressFormatter.Format(address)
+                : device.Name.Trim();
         }
+
+        lock (_gate)
+            _trustedDeviceNames = names;
     }
 
-    private void OnAdvertisementReceived(BluetoothLEAdvertisementWatcher sender, BluetoothLEAdvertisementReceivedEventArgs args)
+    public void Dispose()
     {
-        var bluetoothAddress = args.BluetoothAddress;
-        var macAddress = BluetoothAddressFormatter.Format(bluetoothAddress);
-        var trustedName = GetTrustedDeviceName(macAddress);
-        var isTrustedDevice = trustedName != null;
-        var isDiscoveryActive = _isDiscoveryActive;
-
-        if (!isTrustedDevice && !isDiscoveryActive)
-            return;
-
-        var rawRssi = (double)args.RawSignalStrengthInDBm;
-        var timestamp = args.Timestamp.UtcDateTime;
-
-        // Try advertisement names first. Some devices put the name in raw
-        // advertising data sections instead of Advertisement.LocalName.
-        string? advertisedName = NormalizeDeviceName(args.Advertisement.LocalName)
-            ?? GetNameFromAdvertisementDataSections(args.Advertisement);
-
-        // Apply RSSI smoothing
-        double smoothedRssi;
-        try
+        lock (_gate)
         {
-            smoothedRssi = _rssiSmoother.Smooth(bluetoothAddress, rawRssi);
-        }
-        catch (ArgumentException)
-        {
-            // Invalid RSSI value (0 or positive), discard this advertisement
-            return;
+            if (_disposed)
+                return;
+            _disposed = true;
         }
 
-        var deviceName = advertisedName
-            ?? trustedName
-            ?? GetKnownDeviceName(bluetoothAddress)
-            ?? "Unknown";
-
-        if (deviceName == "Unknown" && isDiscoveryActive)
+        Stop();
+        RunOnDispatcher(() =>
         {
-            FireAndUpdate(deviceName, bluetoothAddress, macAddress, rawRssi, smoothedRssi, timestamp);
-            _ = ResolveDeviceNameForDiscoveryAsync(bluetoothAddress, macAddress, rawRssi, smoothedRssi, timestamp);
-            return;
-        }
-
-        // Cache the resolved name if it's meaningful
-        if (deviceName != "Unknown")
-        {
-            _resolvedNames[bluetoothAddress] = deviceName;
-        }
-
-        FireAndUpdate(deviceName, bluetoothAddress, macAddress, rawRssi, smoothedRssi, timestamp);
+            if (_deviceBatch.Clear())
+                DevicesChanged?.Invoke(this, EventArgs.Empty);
+        });
     }
 
-    private async Task ResolveDeviceNameForDiscoveryAsync(
-        ulong bluetoothAddress,
-        string macAddress,
-        double rawRssi,
-        double smoothedRssi,
-        DateTime timestamp)
+    private void StartCore()
     {
-        if (!_pendingNameResolutions.TryAdd(bluetoothAddress, 0))
+        if (_disposed || IsScanning)
             return;
 
+        lock (_gate)
+        {
+            if (!_shouldRun)
+                return;
+        }
+
+        BluetoothLEAdvertisementWatcher? watcher = null;
         try
         {
-            var deviceName = await ResolveNameFromDeviceInformationAsync(bluetoothAddress)
-                ?? "Unknown";
-
-            if (deviceName == "Unknown")
+            watcher = new BluetoothLEAdvertisementWatcher
             {
-                try
+                ScanningMode = BluetoothLEScanningMode.Passive
+            };
+            watcher.Received += OnAdvertisementReceived;
+            watcher.Stopped += OnWatcherStopped;
+
+            lock (_gate)
+            {
+                if (!_shouldRun || _disposed)
                 {
-                    using var device = await BluetoothLEDevice.FromBluetoothAddressAsync(bluetoothAddress);
-                    if (device != null)
+                    watcher.Received -= OnAdvertisementReceived;
+                    watcher.Stopped -= OnWatcherStopped;
+                    return;
+                }
+                _watcher = watcher;
+                _session++;
+            }
+
+            watcher.Start();
+            if (watcher.Status != BluetoothLEAdvertisementWatcherStatus.Started)
+            {
+                HandleWatcherStopped(watcher);
+                return;
+            }
+            lock (_gate)
+            {
+                if (!ReferenceEquals(_watcher, watcher))
+                    return;
+                Volatile.Write(ref _isScanning, 1);
+            }
+            StopRetryTimer();
+            EnsureCollectionTimers();
+            RaiseScanningStateChanged();
+            ResumeDiscoveryIfRequested();
+        }
+        catch (Exception ex) when (ex is PlatformNotSupportedException ||
+                                   ex is System.Runtime.InteropServices.COMException)
+        {
+            if (watcher != null)
+            {
+                watcher.Received -= OnAdvertisementReceived;
+                watcher.Stopped -= OnWatcherStopped;
+            }
+            lock (_gate)
+            {
+                if (ReferenceEquals(_watcher, watcher))
+                    _watcher = null;
+                _session++;
+            }
+            SetScanning(false);
+            SetDiscoveryActive(false);
+            ScheduleRetry();
+        }
+    }
+
+    private void StopCore()
+    {
+        StopRetryTimer();
+        _batchTimer?.Stop();
+        _batchTimer = null;
+        _cleanupTimer?.Stop();
+        _cleanupTimer = null;
+        _discoveryTimer?.Stop();
+        _discoveryTimer = null;
+
+        BluetoothLEAdvertisementWatcher? watcher;
+        lock (_gate)
+        {
+            watcher = _watcher;
+            _watcher = null;
+        }
+        if (watcher == null)
+            return;
+
+        watcher.Received -= OnAdvertisementReceived;
+        watcher.Stopped -= OnWatcherStopped;
+        try
+        {
+            watcher.Stop();
+        }
+        catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException)
+        {
+            // The adapter may already have disappeared.
+        }
+    }
+
+    private void OnAdvertisementReceived(
+        BluetoothLEAdvertisementWatcher sender,
+        BluetoothLEAdvertisementReceivedEventArgs args)
+    {
+        long session;
+        var address = args.BluetoothAddress;
+        var rawRssi = (double)args.RawSignalStrengthInDBm;
+        if (rawRssi >= 0 || rawRssi <= -127)
+            return;
+
+        lock (_gate)
+        {
+            if (!ReferenceEquals(sender, _watcher) || !IsScanning)
+                return;
+            _trustedDeviceNames.TryGetValue(address, out var trustedName);
+            var discoveryActive = IsDiscoveryActive;
+            if (trustedName is null && !discoveryActive)
+                return;
+
+            session = _session;
+            var timestamp = args.Timestamp.UtcDateTime;
+            var smoothedRssi = _rssiSmoother.Smooth(address, rawRssi);
+            var macAddress = BluetoothAddressFormatter.Format(address);
+            // Only the discovery surface needs the advertisement's display name.
+            var advertisedName = discoveryActive
+                ? NormalizeDeviceName(args.Advertisement.LocalName) ?? GetNameFromAdvertisementDataSections(args.Advertisement)
+                : null;
+            var cachedName = advertisedName is null && trustedName is null ? GetCachedName(address) : null;
+            var deviceName = advertisedName ?? trustedName ?? cachedName ?? "Unknown";
+            if (advertisedName is not null)
+                CacheName(address, advertisedName);
+            _deviceBatch.QueueSample(deviceName, address, macAddress, rawRssi, smoothedRssi, timestamp);
+
+            // Publish before releasing the session gate; Stop cannot reset the session
+            // and let a callback from the old watcher publish into a new one.
+            if (trustedName is not null)
+            {
+                AdvertisementReceived?.Invoke(this, new BleAdvertisementReceivedEventArgs
+                {
+                    Name = trustedName,
+                    BluetoothAddress = address,
+                    MacAddress = macAddress,
+                    RawRssi = rawRssi,
+                    SmoothedRssi = smoothedRssi,
+                    Timestamp = timestamp
+                });
+            }
+
+            if (!discoveryActive || deviceName != "Unknown" || cachedName is not null)
+                return;
+        }
+        _ = ResolveDeviceNameForDiscoveryAsync(address, session);
+    }
+
+    private async Task ResolveDeviceNameForDiscoveryAsync(ulong bluetoothAddress, long session)
+    {
+        if (_pendingNameResolutions.Count >= MaximumPendingLookups ||
+            !_pendingNameResolutions.TryAdd(bluetoothAddress, 0))
+        {
+            return;
+        }
+
+        try
+        {
+            await _nameLookupSlots.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (!IsCurrentDiscoverySession(session))
+                    return;
+
+                var deviceName = await ResolveNameFromDeviceInformationAsync(bluetoothAddress)
+                    .ConfigureAwait(false);
+                if (deviceName == null)
+                {
+                    try
                     {
-                        deviceName = NormalizeDeviceName(device.Name)
-                            ?? NormalizeDeviceName(device.DeviceInformation?.Name)
-                            ?? GetNameFromDeviceInformationProperties(device.DeviceInformation)
-                            ?? "Unknown";
+                        using var device = await BluetoothLEDevice.FromBluetoothAddressAsync(bluetoothAddress);
+                        deviceName = NormalizeDeviceName(device?.Name)
+                            ?? NormalizeDeviceName(device?.DeviceInformation?.Name)
+                            ?? GetNameFromDeviceInformationProperties(device?.DeviceInformation);
+                    }
+                    catch
+                    {
+                        // Name enrichment is best effort.
                     }
                 }
-                catch
+
+                lock (_gate)
                 {
-                    // Name lookup is best-effort during manual discovery.
+                    if (!_disposed && _shouldRun && session == _session && IsDiscoveryActive)
+                    {
+                        CacheName(bluetoothAddress, deviceName ?? "Unknown");
+                        if (deviceName is not null)
+                            _deviceBatch.QueueName(bluetoothAddress, deviceName);
+                    }
                 }
             }
-
-            if (deviceName != "Unknown")
+            finally
             {
-                _resolvedNames[bluetoothAddress] = deviceName;
+                _nameLookupSlots.Release();
             }
-
-            FireAndUpdate(deviceName, bluetoothAddress, macAddress, rawRssi, smoothedRssi, timestamp);
         }
         finally
         {
@@ -266,33 +361,242 @@ public class BleScanner : IBleScanner
         }
     }
 
+    private bool IsCurrentDiscoverySession(long session)
+    {
+        lock (_gate)
+            return !_disposed && _shouldRun && session == _session && IsDiscoveryActive;
+    }
+
+    private void OnWatcherStopped(
+        BluetoothLEAdvertisementWatcher sender,
+        BluetoothLEAdvertisementWatcherStoppedEventArgs args) => HandleWatcherStopped(sender);
+
+    private void HandleWatcherStopped(BluetoothLEAdvertisementWatcher sender)
+    {
+        long stoppedSession;
+        lock (_gate)
+        {
+            if (!ReferenceEquals(sender, _watcher))
+                return;
+            sender.Received -= OnAdvertisementReceived;
+            sender.Stopped -= OnWatcherStopped;
+            _watcher = null;
+            stoppedSession = ++_session;
+            SetScanning(false);
+            SetDiscoveryActive(false);
+            _rssiSmoother.ResetAll();
+            _deviceBatch.DiscardPending();
+        }
+
+        RunOnDispatcher(() =>
+        {
+            lock (_gate)
+            {
+                if (stoppedSession != _session)
+                    return;
+            }
+            _batchTimer?.Stop();
+            _batchTimer = null;
+            _cleanupTimer?.Stop();
+            _cleanupTimer = null;
+            ScheduleRetry();
+        });
+    }
+
+    private void EnsureCollectionTimers()
+    {
+        _batchTimer ??= new DispatcherTimer(DispatcherPriority.Background, _dispatcher)
+        {
+            Interval = BatchInterval
+        };
+        _batchTimer.Tick -= OnBatchTimerTick;
+        _batchTimer.Tick += OnBatchTimerTick;
+        _batchTimer.Start();
+
+        _cleanupTimer ??= new DispatcherTimer(DispatcherPriority.Background, _dispatcher)
+        {
+            Interval = CleanupInterval
+        };
+        _cleanupTimer.Tick -= OnCleanupTimerTick;
+        _cleanupTimer.Tick += OnCleanupTimerTick;
+        _cleanupTimer.Start();
+    }
+
+    private void OnBatchTimerTick(object? sender, EventArgs e)
+    {
+        if (_deviceBatch.Apply())
+            DevicesChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void OnCleanupTimerTick(object? sender, EventArgs e)
+    {
+        if (_deviceBatch.RemoveStale(DateTime.UtcNow, StaleDeviceThreshold))
+            DevicesChanged?.Invoke(this, EventArgs.Empty);
+        PruneNameCache();
+    }
+
+    private void ScheduleRetry()
+    {
+        lock (_gate)
+        {
+            if (!_shouldRun || _disposed)
+                return;
+        }
+        if (!_dispatcher.CheckAccess())
+        {
+            _dispatcher.InvokeAsync(ScheduleRetry);
+            return;
+        }
+
+        _retryTimer ??= new DispatcherTimer(DispatcherPriority.Background, _dispatcher)
+        {
+            Interval = RetryInterval
+        };
+        _retryTimer.Tick -= OnRetryTimerTick;
+        _retryTimer.Tick += OnRetryTimerTick;
+        _retryTimer.Start();
+    }
+
+    private void OnRetryTimerTick(object? sender, EventArgs e) => StartCore();
+
+    private void StopRetryTimer()
+    {
+        _retryTimer?.Stop();
+        _retryTimer = null;
+    }
+
+    private void ConfigureDiscoveryTimer()
+    {
+        _discoveryTimer?.Stop();
+        var remaining = _discoveryDeadlineUtc - DateTime.UtcNow;
+        if (remaining <= TimeSpan.Zero)
+        {
+            StopDiscovery();
+            return;
+        }
+
+        _discoveryTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher)
+        {
+            Interval = remaining
+        };
+        _discoveryTimer.Tick += OnDiscoveryTimerTick;
+        _discoveryTimer.Start();
+    }
+
+    private void OnDiscoveryTimerTick(object? sender, EventArgs e) => StopDiscovery();
+
+    private void ResumeDiscoveryIfRequested()
+    {
+        lock (_gate)
+        {
+            if (_discoveryDeadlineUtc <= DateTime.UtcNow)
+                return;
+        }
+        ConfigureDiscoveryTimer();
+        SetDiscoveryActive(true);
+    }
+
+    private void SetScanning(bool value)
+    {
+        var changed = Interlocked.Exchange(ref _isScanning, value ? 1 : 0) != (value ? 1 : 0);
+        if (changed)
+            RaiseScanningStateChanged();
+    }
+
+    private void SetDiscoveryActive(bool value)
+    {
+        var changed = Interlocked.Exchange(ref _isDiscoveryActive, value ? 1 : 0) != (value ? 1 : 0);
+        if (changed)
+            RaiseScanningStateChanged();
+    }
+
+    private void RaiseScanningStateChanged()
+    {
+        if (_dispatcher.CheckAccess())
+            ScanningStateChanged?.Invoke(this, EventArgs.Empty);
+        else
+            _dispatcher.InvokeAsync(() => ScanningStateChanged?.Invoke(this, EventArgs.Empty));
+    }
+
+
+    private string? GetCachedName(ulong address)
+    {
+        if (!_resolvedNames.TryGetValue(address, out var entry))
+            return null;
+        if (DateTime.UtcNow - entry.CachedAtUtc <= GetNameTtl(entry))
+            return entry.Name;
+        _resolvedNames.TryRemove(address, out _);
+        return null;
+    }
+
+    private void CacheName(ulong address, string name)
+    {
+        if (_resolvedNames.Count >= MaximumNameCacheEntries && !_resolvedNames.ContainsKey(address))
+            PruneNameCache(forceOne: true);
+        if (_resolvedNames.Count < MaximumNameCacheEntries || _resolvedNames.ContainsKey(address))
+            _resolvedNames[address] = new NameCacheEntry(name, DateTime.UtcNow);
+    }
+
+    private void PruneNameCache(bool forceOne = false)
+    {
+        var now = DateTime.UtcNow;
+        foreach (var entry in _resolvedNames)
+        {
+            if (now - entry.Value.CachedAtUtc > GetNameTtl(entry.Value))
+                _resolvedNames.TryRemove(entry.Key, out _);
+        }
+        if (forceOne && _resolvedNames.Count >= MaximumNameCacheEntries)
+        {
+            var oldest = _resolvedNames.OrderBy(pair => pair.Value.CachedAtUtc).FirstOrDefault();
+            if (!oldest.Equals(default(KeyValuePair<ulong, NameCacheEntry>)))
+                _resolvedNames.TryRemove(oldest.Key, out _);
+        }
+    }
+
+    private static TimeSpan GetNameTtl(NameCacheEntry entry) => entry.Name == "Unknown" ? UnknownNameTtl : NameCacheTtl;
+
+    private static bool TryParseBluetoothAddress(string? value, out ulong address)
+    {
+        address = 0;
+        if (string.IsNullOrWhiteSpace(value))
+            return false;
+        Span<char> normalized = stackalloc char[12];
+        var length = 0;
+        foreach (var character in value)
+        {
+            if (character is ':' or '-' or ' ')
+                continue;
+            if (length >= normalized.Length || !Uri.IsHexDigit(character))
+                return false;
+            normalized[length++] = character;
+        }
+        return length == 12 &&
+            ulong.TryParse(normalized, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out address);
+    }
+
     private static string? GetNameFromAdvertisementDataSections(BluetoothLEAdvertisement advertisement)
     {
         foreach (var section in advertisement.DataSections)
         {
-            if (section.DataType != 0x08 && section.DataType != 0x09)
+            if (section.DataType is not (0x08 or 0x09))
                 continue;
-
             var length = (int)section.Data.Length;
             if (length <= 0 || length > 248)
                 continue;
-
             try
             {
                 var bytes = new byte[length];
                 using var reader = DataReader.FromBuffer(section.Data);
                 reader.ReadBytes(bytes);
-                var name = Encoding.UTF8.GetString(bytes);
-                var normalizedName = NormalizeDeviceName(name);
-                if (normalizedName != null)
-                    return normalizedName;
+                var name = NormalizeDeviceName(Encoding.UTF8.GetString(bytes));
+                if (name != null)
+                    return name;
             }
             catch
             {
                 // Ignore malformed advertisement data.
             }
         }
-
         return null;
     }
 
@@ -312,10 +616,8 @@ public class BleScanner : IBleScanner
         }
         catch
         {
-            // The device information database is not always available for
-            // transient BLE advertisements.
+            // Transient advertisements may not exist in the device database.
         }
-
         return null;
     }
 
@@ -323,17 +625,14 @@ public class BleScanner : IBleScanner
     {
         if (deviceInformation == null)
             return null;
-
         foreach (var propertyName in DeviceNameProperties)
         {
-            if (deviceInformation.Properties.TryGetValue(propertyName, out var value))
+            if (deviceInformation.Properties.TryGetValue(propertyName, out var value) &&
+                NormalizeDeviceName(value as string) is { } name)
             {
-                var name = NormalizeDeviceName(value as string);
-                if (name != null)
-                    return name;
+                return name;
             }
         }
-
         return null;
     }
 
@@ -341,16 +640,29 @@ public class BleScanner : IBleScanner
     {
         if (string.IsNullOrWhiteSpace(name))
             return null;
-
         var trimmed = name.Trim('\0', ' ', '\t', '\r', '\n');
-        if (trimmed.Length == 0
-            || trimmed.Equals("Unknown", StringComparison.OrdinalIgnoreCase)
-            || trimmed.StartsWith("Bluetooth ", StringComparison.OrdinalIgnoreCase))
-        {
-            return null;
-        }
+        return trimmed.Length == 0 ||
+               trimmed.Equals("Unknown", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.StartsWith("Bluetooth ", StringComparison.OrdinalIgnoreCase)
+            ? null
+            : trimmed;
+    }
 
-        return trimmed;
+    private void RunOnDispatcher(Action action)
+    {
+        if (_dispatcher.CheckAccess())
+            action();
+        else
+            _dispatcher.InvokeAsync(action);
+    }
+
+    private void ThrowIfDisposed()
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+                throw new ObjectDisposedException(nameof(BleScanner));
+        }
     }
 
     private static readonly string[] DeviceNameProperties =
@@ -360,127 +672,5 @@ public class BleScanner : IBleScanner
         "System.Devices.Name"
     ];
 
-    private string? GetTrustedDeviceName(string macAddress)
-    {
-        lock (_trustedDevicesLock)
-        {
-            return _trustedDeviceNamesByMac.TryGetValue(macAddress, out var name) ? name : null;
-        }
-    }
-
-    private string? GetKnownDeviceName(ulong bluetoothAddress)
-    {
-        if (_resolvedNames.TryGetValue(bluetoothAddress, out var cachedName))
-            return cachedName;
-
-        var existing = FindDeviceByAddress(bluetoothAddress);
-        if (existing != null && existing.Name != "Unknown" && !existing.Name.StartsWith("Bluetooth "))
-            return existing.Name;
-
-        return null;
-    }
-
-    private void FireAndUpdate(string deviceName, ulong bluetoothAddress, string macAddress, double rawRssi, double smoothedRssi, DateTime timestamp)
-    {
-        // Fire the event
-        var eventArgs = new BleAdvertisementReceivedEventArgs
-        {
-            Name = deviceName,
-            BluetoothAddress = bluetoothAddress,
-            MacAddress = macAddress,
-            RawRssi = rawRssi,
-            SmoothedRssi = smoothedRssi,
-            Timestamp = timestamp
-        };
-        AdvertisementReceived?.Invoke(this, eventArgs);
-
-        // Marshal UI updates to the dispatcher thread
-        _dispatcher.InvokeAsync(() =>
-        {
-            UpdateScannedDevice(deviceName, bluetoothAddress, macAddress, rawRssi, smoothedRssi, timestamp);
-        });
-    }
-
-    private void UpdateScannedDevice(string name, ulong bluetoothAddress, string macAddress, double rawRssi, double smoothedRssi, DateTime timestamp)
-    {
-        // Deduplicate by BluetoothAddress
-        var existingDevice = FindDeviceByAddress(bluetoothAddress);
-
-        if (existingDevice != null)
-        {
-            // Only update name if the new name is not "Unknown" or the existing name is also "Unknown"
-            if (name != "Unknown" || existingDevice.Name == "Unknown")
-            {
-                existingDevice.Name = name;
-            }
-            existingDevice.RawRssi = rawRssi;
-            existingDevice.SmoothedRssi = smoothedRssi;
-            existingDevice.LastSeen = timestamp;
-        }
-        else
-        {
-            // Add new device
-            var newDevice = new ScannedDevice
-            {
-                Name = name,
-                BluetoothAddress = bluetoothAddress,
-                MacAddress = macAddress,
-                RawRssi = rawRssi,
-                SmoothedRssi = smoothedRssi,
-                LastSeen = timestamp
-            };
-            ScannedDevices.Add(newDevice);
-        }
-    }
-
-    private ScannedDevice? FindDeviceByAddress(ulong bluetoothAddress)
-    {
-        for (int i = 0; i < ScannedDevices.Count; i++)
-        {
-            if (ScannedDevices[i].BluetoothAddress == bluetoothAddress)
-                return ScannedDevices[i];
-        }
-        return null;
-    }
-
-    private void OnCleanupTimerTick(object? sender, EventArgs e)
-    {
-        var now = DateTime.UtcNow;
-        for (int i = ScannedDevices.Count - 1; i >= 0; i--)
-        {
-            if (now - ScannedDevices[i].LastSeen > StaleDeviceThreshold)
-            {
-                ScannedDevices.RemoveAt(i);
-            }
-        }
-    }
-
-    private void RemoveUntrustedDevices()
-    {
-        for (int i = ScannedDevices.Count - 1; i >= 0; i--)
-        {
-            if (GetTrustedDeviceName(ScannedDevices[i].MacAddress) == null)
-            {
-                ScannedDevices.RemoveAt(i);
-            }
-        }
-    }
-
-    private void OnWatcherStopped(BluetoothLEAdvertisementWatcher sender, BluetoothLEAdvertisementWatcherStoppedEventArgs args)
-    {
-        // Only disable scanning for adapter-related errors
-        if (args.Error == BluetoothError.RadioNotAvailable ||
-            args.Error == BluetoothError.ResourceInUse)
-        {
-            _dispatcher.InvokeAsync(() =>
-            {
-                IsScanning = false;
-                _cleanupTimer?.Stop();
-                _notificationService.ShowError(
-                    "Bluetooth hardware is not available. BLE scanning has been disabled.",
-                    "BLE Scanner Error");
-            });
-        }
-        // Other errors (permissions, resource constraints) do NOT disable scanning
-    }
+    private sealed record NameCacheEntry(string Name, DateTime CachedAtUtc);
 }

@@ -1,7 +1,8 @@
 using System.IO;
+using System.Text;
 using System.Text.Json;
+using BLEProximity.Helpers;
 using BLEProximity.Models;
-
 namespace BLEProximity.Services;
 
 public class ConfigManager : IConfigManager
@@ -15,6 +16,7 @@ public class ConfigManager : IConfigManager
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
         WriteIndented = true
     };
 
@@ -46,62 +48,54 @@ public class ConfigManager : IConfigManager
 
     public AppConfig Load()
     {
-        if (!File.Exists(_configFilePath))
-        {
-            _currentConfig = CreateDefaultConfig();
-            EnsureDirectoryExists();
-            WriteConfigToFile(_currentConfig);
-            return _currentConfig;
-        }
-
         try
         {
             var json = File.ReadAllText(_configFilePath);
             var config = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions);
-
-            if (config == null)
+            if (config is null)
             {
                 return HandleMalformedConfig();
             }
 
-            NormalizeConfig(config);
-            _currentConfig = config;
+            _currentConfig = AppConfigValidation.Normalize(config);
+            return _currentConfig;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            _currentConfig = new AppConfig();
+            if (!TryWriteAtomically(_currentConfig, out var error))
+                ShowPersistenceError("load", error!);
             return _currentConfig;
         }
         catch (JsonException)
         {
             return HandleMalformedConfig();
         }
-        catch (IOException)
-        {
-            return HandleMalformedConfig();
-        }
-    }
-
-    public void Save(AppConfig config)
-    {
-        try
-        {
-            EnsureDirectoryExists();
-            var json = JsonSerializer.Serialize(config, JsonOptions);
-            File.WriteAllText(_configFilePath, json);
-            _currentConfig = config;
-            ConfigChanged?.Invoke(this, new ConfigChangedEventArgs { Config = config });
-        }
         catch (IOException ex)
         {
-            // Retain in-memory config, display error message indicating save failed
-            _notificationService.ShowError(
-                $"Failed to save configuration: {ex.Message}\n\nYour settings are retained in memory but could not be written to disk.",
-                "Configuration Save Error");
+            ShowPersistenceError("load", ex);
+            return _currentConfig;
         }
         catch (UnauthorizedAccessException ex)
         {
-            // Retain in-memory config, display error message indicating save failed
-            _notificationService.ShowError(
-                $"Failed to save configuration: {ex.Message}\n\nYour settings are retained in memory but could not be written to disk.",
-                "Configuration Save Error");
+            ShowPersistenceError("load", ex);
+            return _currentConfig;
         }
+    }
+
+    public bool Save(AppConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        var normalized = AppConfigValidation.Normalize(config);
+        if (!TryWriteAtomically(normalized, out var error))
+        {
+            ShowPersistenceError("save", error!);
+            return false;
+        }
+
+        _currentConfig = normalized;
+        ConfigChanged?.Invoke(this, new ConfigChangedEventArgs { Config = normalized });
+        return true;
     }
 
     /// <summary>
@@ -111,80 +105,94 @@ public class ConfigManager : IConfigManager
 
     private AppConfig HandleMalformedConfig()
     {
-        // Rename corrupt file to .bak
+        var backupSucceeded = false;
         try
         {
             var backupPath = _configFilePath + ".bak";
-            if (File.Exists(backupPath))
-            {
-                File.Delete(backupPath);
-            }
-            File.Move(_configFilePath, backupPath);
+            File.Move(_configFilePath, backupPath, overwrite: true);
+            backupSucceeded = true;
         }
-        catch
+        catch (IOException)
         {
-            // Best effort to rename; if it fails, proceed with creating defaults
+            // Keep the malformed source intact if it cannot be moved.
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Keep the malformed source intact if it cannot be moved.
         }
 
-        // Create fresh default config
-        _currentConfig = CreateDefaultConfig();
-        EnsureDirectoryExists();
-        WriteConfigToFile(_currentConfig);
+        _currentConfig = AppConfigValidation.Normalize(CreateDefaultConfig());
+        if (backupSucceeded && !TryWriteAtomically(_currentConfig, out var writeError))
+        {
+            ShowPersistenceError("recover", writeError!);
+        }
 
-        // Pause startup until user acknowledges modal notification
         _notificationService.ShowWarning(
-            "The configuration file was corrupted and has been reset to default values.\n\nThe corrupt file has been renamed with a .bak extension.",
+            backupSucceeded
+                ? "The configuration file was corrupted and has been reset to default values.\n\nThe corrupt file has been renamed with a .bak extension."
+                : "The configuration file is corrupted. Default values are being used, but the corrupt file could not be backed up or replaced.",
             "Configuration Reset");
 
         return _currentConfig;
     }
 
-    private static AppConfig CreateDefaultConfig()
-    {
-        return new AppConfig
-        {
-            StartWithWindows = false,
-            UseMultiDevice = false,
-            DarkMode = false,
-            SingleTargetMac = null,
-            TrustedDevices = new List<TrustedDeviceConfig>(),
-            InRangeThreshold = -70,
-            OutOfRangeThreshold = -75,
-            OutOfRangeTimeoutSec = 10,
-            RssiAlpha = 0.3,
-            CommandPreset = "LockWorkstation",
-            CustomCommand = null,
-            GracePeriodSec = 5,
-            MissingBeaconGraceSec = 3
-        };
-    }
+    private static AppConfig CreateDefaultConfig() => new();
 
-    private static void NormalizeConfig(AppConfig config)
+    private bool TryWriteAtomically(AppConfig config, out Exception? error)
     {
-        if (config.MissingBeaconGraceSec <= 0)
-        {
-            config.MissingBeaconGraceSec = 3;
-        }
-    }
-
-    private void EnsureDirectoryExists()
-    {
-        if (!Directory.Exists(_configDirectory))
-        {
-            Directory.CreateDirectory(_configDirectory);
-        }
-    }
-
-    private void WriteConfigToFile(AppConfig config)
-    {
+        error = null;
+        string? temporaryPath = null;
         try
         {
+            var directory = Path.GetDirectoryName(_configFilePath);
+            if (string.IsNullOrEmpty(directory))
+                directory = _configDirectory;
+            Directory.CreateDirectory(directory);
+            temporaryPath = Path.Combine(directory, $".{Path.GetFileName(_configFilePath)}.{Guid.NewGuid():N}.tmp");
             var json = JsonSerializer.Serialize(config, JsonOptions);
-            File.WriteAllText(_configFilePath, json);
+            using (var stream = new FileStream(
+                       temporaryPath,
+                       FileMode.CreateNew,
+                       FileAccess.Write,
+                       FileShare.None,
+                       4096,
+                       FileOptions.WriteThrough))
+            using (var writer = new StreamWriter(stream, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
+            {
+                writer.Write(json);
+                writer.Flush();
+                stream.Flush(flushToDisk: true);
+            }
+
+            File.Move(temporaryPath, _configFilePath, overwrite: true);
+            temporaryPath = null;
+            return true;
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // If we can't write the default config, proceed with in-memory defaults
+            error = ex;
+            return false;
         }
+        finally
+        {
+            if (temporaryPath is not null)
+            {
+                try
+                {
+                    File.Delete(temporaryPath);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Best-effort cleanup after a failed commit.
+                }
+            }
+        }
+    }
+
+    private void ShowPersistenceError(string operation, Exception error)
+    {
+        _notificationService.ShowError(
+            $"Failed to {operation} configuration: {error.Message}",
+            "Configuration Error");
     }
 }

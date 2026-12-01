@@ -287,26 +287,11 @@ public class SingleInstance_Tests : IDisposable
             rssiSmoother.Alpha = config.RssiAlpha;
             Assert.Equal(0.3, rssiSmoother.Alpha);
 
-            // Step 5: ProximityMonitor can be created and configured
             var proximityMonitor = new ProximityMonitor();
-            proximityMonitor.Configure(new Models.ProximityConfig
-            {
-                InRangeThreshold = config.InRangeThreshold,
-                OutOfRangeThreshold = config.OutOfRangeThreshold,
-                OutOfRangeTimeoutSec = config.OutOfRangeTimeoutSec,
-                GracePeriodSec = config.GracePeriodSec
-            });
-            Assert.Equal(Models.ProximityState.InRange, proximityMonitor.CurrentState);
-
-            // Step 6: MultiDevicePolicy can be created from config
-            var multiDevicePolicy = new MultiDevicePolicy(
-                config.InRangeThreshold,
-                config.OutOfRangeThreshold,
-                config.OutOfRangeTimeoutSec,
-                !config.UseMultiDevice);
-            Assert.NotNull(multiDevicePolicy);
-
-            // All components initialized successfully in order
+            proximityMonitor.Configure(new Models.ProximityConfig(
+                config.InRangeThreshold, config.OutOfRangeThreshold, config.OutOfRangeTimeoutSec,
+                config.GracePeriodSec, config.MissingBeaconGraceSec, config.CountdownSec), []);
+            Assert.Equal(Models.ProximityState.Idle, proximityMonitor.Evaluate().State);
         }
         finally
         {

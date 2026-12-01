@@ -10,6 +10,6 @@ public class ConfigChangedEventArgs : EventArgs
 public interface IConfigManager
 {
     AppConfig Load();
-    void Save(AppConfig config);
+    bool Save(AppConfig config);
     event EventHandler<ConfigChangedEventArgs>? ConfigChanged;
 }

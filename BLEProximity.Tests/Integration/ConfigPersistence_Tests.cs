@@ -117,7 +117,8 @@ public class ConfigPersistence_Tests : IDisposable
             CommandPreset = "MuteVolume",
             CustomCommand = new CommandConfig("powershell.exe", "-Command \"Start-Sleep 1\""),
             GracePeriodSec = 10,
-            MissingBeaconGraceSec = 4
+            MissingBeaconGraceSec = 4,
+            CountdownSec = 8
         };
 
         var options = new JsonSerializerOptions
@@ -152,6 +153,7 @@ public class ConfigPersistence_Tests : IDisposable
         Assert.Equal("-Command \"Start-Sleep 1\"", loaded.CustomCommand.Arguments);
         Assert.Equal(10, loaded.GracePeriodSec);
         Assert.Equal(4, loaded.MissingBeaconGraceSec);
+        Assert.Equal(8, loaded.CountdownSec);
     }
 
     [Fact]
@@ -174,6 +176,40 @@ public class ConfigPersistence_Tests : IDisposable
         // Assert: no warnings or errors for valid file
         Assert.Empty(_notificationService.WarningMessages);
         Assert.Empty(_notificationService.ErrorMessages);
+    }
+
+    [Fact]
+    public void Load_OldConfigWithoutNewFields_PreservesValuesAndRoundTrips()
+    {
+        Directory.CreateDirectory(_tempDirectory);
+        File.WriteAllText(_configFilePath,
+            """
+            {
+              "startWithWindows": true,
+              "singleTargetMac": "aa:bb:cc:dd:ee:ff",
+              "trustedDevices": [],
+              "inRangeThreshold": -61,
+              "outOfRangeThreshold": -72,
+              "outOfRangeTimeoutSec": 14,
+              "rssiAlpha": 0.25,
+              "commandPreset": "MuteVolume",
+              "gracePeriodSec": 7,
+              "missingBeaconGraceSec": 2
+            }
+            """);
+
+        var manager = CreateConfigManager();
+        var loaded = manager.Load();
+
+        Assert.True(loaded.StartWithWindows);
+        Assert.Equal("AABBCCDDEEFF", loaded.SingleTargetMac);
+        Assert.Equal(-61, loaded.InRangeThreshold);
+        Assert.Equal(3, loaded.CountdownSec);
+        Assert.True(manager.Save(loaded));
+
+        var reloaded = CreateConfigManager().Load();
+        Assert.Equal(-61, reloaded.InRangeThreshold);
+        Assert.Equal(3, reloaded.CountdownSec);
     }
 
     #endregion
@@ -203,7 +239,8 @@ public class ConfigPersistence_Tests : IDisposable
             RssiAlpha = 0.15,
             CommandPreset = "CustomScript",
             CustomCommand = new CommandConfig("C:\\Scripts\\lock.bat", "--mac {mac} --name {name}"),
-            GracePeriodSec = 15
+            GracePeriodSec = 15,
+            CountdownSec = 12
         };
 
         // Act: save then create a new manager and load
@@ -232,6 +269,7 @@ public class ConfigPersistence_Tests : IDisposable
         Assert.Equal(config.CustomCommand.ExecutablePath, loaded.CustomCommand!.ExecutablePath);
         Assert.Equal(config.CustomCommand.Arguments, loaded.CustomCommand.Arguments);
         Assert.Equal(config.GracePeriodSec, loaded.GracePeriodSec);
+        Assert.Equal(config.CountdownSec, loaded.CountdownSec);
     }
 
     [Fact]

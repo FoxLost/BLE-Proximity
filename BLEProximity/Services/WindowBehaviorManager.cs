@@ -3,18 +3,14 @@ using System.Windows;
 namespace BLEProximity.Services;
 
 /// <summary>
-/// Manages window minimize/close behavior for the MainWindow.
-/// Ensures the window hides to system tray on minimize and close,
-/// shows a one-time balloon tip on first close, and handles proper
-/// application exit with cleanup.
+/// Manages minimizing, closing to tray, and restoring the settings window.
 /// </summary>
 public class WindowBehaviorManager
 {
     private readonly ITrayManager _trayManager;
-    private readonly IBleScanner _bleScanner;
     private Window? _window;
     private bool _hasShownFirstCloseBalloon;
-    private bool _isExiting;
+    private bool _hasSavedPlacement;
 
     // Store window position/size for restore
     private double _lastWindowTop;
@@ -23,10 +19,9 @@ public class WindowBehaviorManager
     private double _lastWindowHeight;
     private WindowState _lastWindowState = WindowState.Normal;
 
-    public WindowBehaviorManager(ITrayManager trayManager, IBleScanner bleScanner)
+    public WindowBehaviorManager(ITrayManager trayManager)
     {
         _trayManager = trayManager ?? throw new ArgumentNullException(nameof(trayManager));
-        _bleScanner = bleScanner ?? throw new ArgumentNullException(nameof(bleScanner));
     }
 
     /// <summary>
@@ -82,32 +77,17 @@ public class WindowBehaviorManager
     {
         if (_window == null) return;
 
-        _window.Left = _lastWindowLeft;
-        _window.Top = _lastWindowTop;
-        _window.Width = _lastWindowWidth;
-        _window.Height = _lastWindowHeight;
+        if (_hasSavedPlacement)
+        {
+            _window.Left = _lastWindowLeft;
+            _window.Top = _lastWindowTop;
+            _window.Width = _lastWindowWidth;
+            _window.Height = _lastWindowHeight;
+        }
         _window.ShowInTaskbar = true;
         _window.Show();
-        _window.WindowState = _lastWindowState == WindowState.Minimized
-            ? WindowState.Normal
-            : _lastWindowState;
+        _window.WindowState = _lastWindowState;
         _window.Activate();
-    }
-
-    /// <summary>
-    /// Performs a full application exit: stops BLE scanner, disposes resources,
-    /// removes tray icon, and terminates the process.
-    /// </summary>
-    public void ExitApplication()
-    {
-        _isExiting = true;
-
-        // Stop BLE scanner and dispose (disposes BluetoothLEAdvertisementWatcher)
-        _bleScanner.Stop();
-        _bleScanner.Dispose();
-
-        // Shutdown the application (TrayManager cleanup is handled via App shutdown)
-        Application.Current.Shutdown();
     }
 
     /// <summary>
@@ -139,7 +119,7 @@ public class WindowBehaviorManager
         if (_window == null) return;
 
         // If we're actually exiting, allow the close
-        if (_isExiting || IsExplicitExitRequested())
+        if (IsExplicitExitRequested())
         {
             return;
         }
@@ -180,6 +160,7 @@ public class WindowBehaviorManager
             _lastWindowWidth = _window.Width;
             _lastWindowHeight = _window.Height;
             _lastWindowState = _window.WindowState;
+            _hasSavedPlacement = true;
         }
     }
 

@@ -1,6 +1,6 @@
 namespace BLEProximity.Models;
 
-public class AppConfig
+public record class AppConfig
 {
     public bool StartWithWindows { get; set; } = false;
     public bool UseMultiDevice { get; set; } = false;
@@ -15,4 +15,5 @@ public class AppConfig
     public CommandConfig? CustomCommand { get; set; }
     public int GracePeriodSec { get; set; } = 5;
     public int MissingBeaconGraceSec { get; set; } = 3;
+    public int CountdownSec { get; set; } = 3;
 }

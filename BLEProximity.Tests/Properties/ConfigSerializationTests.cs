@@ -95,6 +95,7 @@ public class ConfigSerializationTests
         from customCommand in NullableCommandConfigGen
         from gracePeriodSec in Gen.Choose(0, 30)
         from missingBeaconGraceSec in Gen.Choose(1, 30)
+        from countdownSec in Gen.Choose(1, 30)
         select new AppConfig
         {
             StartWithWindows = startWithWindows,
@@ -109,7 +110,8 @@ public class ConfigSerializationTests
             CommandPreset = commandPreset,
             CustomCommand = customCommand,
             GracePeriodSec = gracePeriodSec,
-            MissingBeaconGraceSec = missingBeaconGraceSec
+            MissingBeaconGraceSec = missingBeaconGraceSec,
+            CountdownSec = countdownSec
         };
 
     private static Arbitrary<AppConfig> AppConfigArbitrary =>
@@ -148,6 +150,7 @@ public class ConfigSerializationTests
             && original.CommandPreset == deserialized.CommandPreset
             && original.GracePeriodSec == deserialized.GracePeriodSec
             && original.MissingBeaconGraceSec == deserialized.MissingBeaconGraceSec
+            && original.CountdownSec == deserialized.CountdownSec
             && TrustedDevicesEqual(original.TrustedDevices, deserialized.TrustedDevices)
             && CommandConfigsEqual(original.CustomCommand, deserialized.CustomCommand);
     }

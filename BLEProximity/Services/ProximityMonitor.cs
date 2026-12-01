@@ -1,382 +1,207 @@
 using BLEProximity.Models;
-using Stateless;
-using System.IO;
 
 namespace BLEProximity.Services;
 
-public class ProximityMonitor : IProximityMonitor, IDisposable
+public enum BeaconPresence { NotSeen, Uncertain, InRange, Weak, Missing }
+
+public readonly record struct BeaconStatus(BeaconPresence Presence, double? Rssi, DateTime? LastSeenUtc);
+
+public readonly record struct ProximityDecision(
+    ProximityState State,
+    int SecondsRemaining = 0,
+    bool Execute = false,
+    ulong? RecoveredAddress = null);
+
+/// <summary>Tracks trusted samples independently of UI batching. Only Evaluate can authorize an action.</summary>
+public sealed class ProximityMonitor(TimeProvider? timeProvider = null)
 {
-    private readonly StateMachine<ProximityState, ProximityTrigger> _stateMachine;
-    private readonly object _lock = new();
+    private readonly TimeProvider _clock = timeProvider ?? TimeProvider.System;
+    private readonly object _gate = new();
+    private readonly Dictionary<ulong, Signal> _signals = new();
+    private ProximityConfig _config = new();
+    private bool _scannerAvailable;
+    private long _readySince;
+    private long? _awaySince;
+    private long? _countdownSince;
+    private ulong? _recoveredAddress;
+    private ProximityState _state = ProximityState.Idle;
 
-    private System.Timers.Timer? _outOfRangeTimer;
-    private System.Timers.Timer? _countdownTimer;
-    private System.Timers.Timer? _gracePeriodTimer;
-
-    private int _outOfRangeTimeoutSec = 10;
-    private int _gracePeriodSec = 5;
-    private int _inRangeThreshold = -70;
-    private int _outOfRangeThreshold = -75;
-
-    private bool _isStarted;
-    private bool _gracePeriodActive;
-    private bool _disposed;
-
-    public ProximityState CurrentState
+    private sealed class Signal
     {
-        get
+        public long ReceivedAt;
+        public DateTime? LastSeenUtc;
+        public double Rssi;
+        public BeaconPresence Presence;
+
+        public void Clear()
         {
-            lock (_lock)
-            {
-                return _stateMachine.State;
-            }
+            LastSeenUtc = null;
+            Presence = BeaconPresence.NotSeen;
         }
     }
 
-    public event EventHandler<ProximityStateChangedEventArgs>? StateChanged;
-
-    public ProximityMonitor()
+    public void Configure(ProximityConfig config, IEnumerable<ulong> targets)
     {
-        _stateMachine = new StateMachine<ProximityState, ProximityTrigger>(
-            ProximityState.InRange, FiringMode.Queued);
-        ConfigureStateMachine();
-    }
-
-    private void ConfigureStateMachine()
-    {
-        _stateMachine.Configure(ProximityState.InRange)
-            .Permit(ProximityTrigger.RssiDropped, ProximityState.OutOfRangePending);
-
-        _stateMachine.Configure(ProximityState.OutOfRangePending)
-            .Permit(ProximityTrigger.RssiRecovered, ProximityState.InRange)
-            .Permit(ProximityTrigger.TimeoutExpired, ProximityState.Countdown);
-
-        _stateMachine.Configure(ProximityState.Countdown)
-            .Permit(ProximityTrigger.RssiRecovered, ProximityState.Cancelled)
-            .Permit(ProximityTrigger.CountdownExpired, ProximityState.Executing);
-
-        _stateMachine.Configure(ProximityState.Cancelled)
-            .Permit(ProximityTrigger.RssiRecovered, ProximityState.InRange);
-
-        _stateMachine.Configure(ProximityState.Executing)
-            .Permit(ProximityTrigger.CommandCompleted, ProximityState.OutOfRangeLatched);
-
-        _stateMachine.Configure(ProximityState.OutOfRangeLatched)
-            .Permit(ProximityTrigger.RssiRecovered, ProximityState.InRange);
-
-        _stateMachine.OnTransitioned(OnTransitioned);
-    }
-
-    public void Configure(ProximityConfig config)
-    {
-        lock (_lock)
+        lock (_gate)
         {
-            _inRangeThreshold = config.InRangeThreshold;
-            _outOfRangeThreshold = config.OutOfRangeThreshold;
-            _outOfRangeTimeoutSec = Math.Clamp(config.OutOfRangeTimeoutSec, 5, 60);
-            _gracePeriodSec = Math.Clamp(config.GracePeriodSec, 0, 30);
+            _config = config;
+            _signals.Clear();
+            foreach (var target in targets)
+                _signals.TryAdd(target, new Signal());
+            Reset();
         }
     }
 
-    public void Start()
+    public void SetScannerAvailable(bool available)
     {
-        lock (_lock)
+        lock (_gate)
         {
-            if (_isStarted)
-            {
-                System.Diagnostics.Debug.WriteLine("[ProximityMonitor] Start called but already started");
+            if (_scannerAvailable == available)
                 return;
-            }
-            
-            System.Diagnostics.Debug.WriteLine($"[ProximityMonitor] Starting monitor with grace period: {_gracePeriodSec}s");
-            _isStarted = true;
-
-            if (_gracePeriodSec > 0)
-            {
-                _gracePeriodActive = true;
-                _gracePeriodTimer = new System.Timers.Timer(_gracePeriodSec * 1000);
-                _gracePeriodTimer.AutoReset = false;
-                _gracePeriodTimer.Elapsed += OnGracePeriodElapsed;
-                _gracePeriodTimer.Start();
-                System.Diagnostics.Debug.WriteLine($"[ProximityMonitor] Grace period timer started for {_gracePeriodSec}s");
-            }
-            else
-            {
-                _gracePeriodActive = false;
-                System.Diagnostics.Debug.WriteLine("[ProximityMonitor] No grace period, monitor active immediately");
-            }
+            _scannerAvailable = available;
+            Reset();
         }
     }
 
-    public void Stop()
+    public void Rearm()
     {
-        lock (_lock)
-        {
-            _isStarted = false;
-            _gracePeriodActive = false;
-            StopAllTimers();
-        }
+        lock (_gate)
+            Reset();
     }
 
-    public void UpdateRssi(ulong bluetoothAddress, double smoothedRssi)
+    public void Observe(ulong address, double rssi, DateTime timestampUtc)
     {
-        lock (_lock)
+        lock (_gate)
         {
-            if (!_isStarted)
-            {
-                System.Diagnostics.Debug.WriteLine("[ProximityMonitor] UpdateRssi called but monitor not started");
+            if (!_scannerAvailable || !double.IsFinite(rssi) || rssi >= 0
+                || !_signals.TryGetValue(address, out var signal) || timestampUtc < signal.LastSeenUtc)
                 return;
+
+            var now = _clock.GetTimestamp();
+            var previous = GetPresence(signal, now);
+            signal.Presence = rssi >= _config.InRangeThreshold ? BeaconPresence.InRange
+                : rssi <= _config.OutOfRangeThreshold ? BeaconPresence.Weak
+                : previous switch
+                {
+                    BeaconPresence.InRange => BeaconPresence.InRange,
+                    BeaconPresence.Weak or BeaconPresence.Missing => BeaconPresence.Weak,
+                    _ => BeaconPresence.Uncertain
+                };
+            signal.ReceivedAt = now;
+            signal.LastSeenUtc = timestampUtc;
+            signal.Rssi = rssi;
+
+            // A recovery between polls must still invalidate a pending deadline.
+            if (signal.Presence == BeaconPresence.InRange
+                && _state is ProximityState.OutOfRangePending or ProximityState.Countdown
+                    or ProximityState.Executing or ProximityState.OutOfRangeLatched)
+                _recoveredAddress ??= address;
+        }
+    }
+
+    public BeaconStatus GetBeaconStatus(ulong address)
+    {
+        lock (_gate)
+        {
+            if (!_signals.TryGetValue(address, out var signal) || signal.LastSeenUtc is null)
+                return new(BeaconPresence.NotSeen, null, null);
+            return new(GetPresence(signal, _clock.GetTimestamp()), signal.Rssi, signal.LastSeenUtc);
+        }
+    }
+
+    public ProximityDecision Evaluate(bool actionInProgress = false)
+    {
+        lock (_gate)
+        {
+            if (_signals.Count == 0)
+                return Transition(ProximityState.Idle);
+            if (!_scannerAvailable)
+                return Transition(ProximityState.ScannerUnavailable);
+            if (_state == ProximityState.Executing)
+                return new(_state);
+
+            var now = _clock.GetTimestamp();
+            if (_clock.GetElapsedTime(_readySince, now).TotalSeconds < _config.GracePeriodSec)
+                return Transition(ProximityState.GracePeriod);
+
+            var recovered = _state == ProximityState.Countdown ? _recoveredAddress : null;
+            if (_recoveredAddress is not null)
+            {
+                _recoveredAddress = null;
+                _state = ProximityState.WaitingForSignal;
+                ClearDeadlines();
             }
 
-            if (_gracePeriodActive)
+            var allAway = true;
+            var anyNear = false;
+            foreach (var signal in _signals.Values)
             {
-                System.Diagnostics.Debug.WriteLine("[ProximityMonitor] UpdateRssi called but grace period is active");
+                var presence = GetPresence(signal, now);
+                allAway &= presence is BeaconPresence.Weak or BeaconPresence.Missing;
+                anyNear |= presence == BeaconPresence.InRange;
+            }
+
+            if (!allAway)
+            {
+                ClearDeadlines();
+                return Transition(anyNear ? ProximityState.InRange : ProximityState.WaitingForSignal,
+                    recovered: recovered);
+            }
+
+            if (_state == ProximityState.OutOfRangeLatched)
+                return new(_state);
+
+            _awaySince ??= now;
+            if (_clock.GetElapsedTime(_awaySince.Value, now).TotalSeconds < _config.OutOfRangeTimeoutSec)
+                return Transition(ProximityState.OutOfRangePending, recovered: recovered);
+
+            // Present a full countdown even if the application was delayed before this poll.
+            _countdownSince ??= now;
+            var remaining = _config.CountdownSec - _clock.GetElapsedTime(_countdownSince.Value, now).TotalSeconds;
+            if (remaining > 0 || actionInProgress)
+                return Transition(ProximityState.Countdown, Math.Max(0, (int)Math.Ceiling(remaining)));
+
+            _state = ProximityState.Executing;
+            return new(_state, Execute: true);
+        }
+    }
+
+    public void ActionCompleted()
+    {
+        lock (_gate)
+        {
+            if (_state != ProximityState.Executing)
                 return;
-            }
-
-            var currentState = _stateMachine.State;
-            Console.WriteLine($"[ProximityMonitor] UpdateRssi: address={bluetoothAddress:X12}, RSSI={smoothedRssi:F1}, state={currentState}, thresholds=({_outOfRangeThreshold}, {_inRangeThreshold})");
-
-            switch (currentState)
-            {
-                case ProximityState.InRange:
-                    if (smoothedRssi < _outOfRangeThreshold)
-                    {
-                        Console.WriteLine($"[ProximityMonitor] RSSI {smoothedRssi:F1} < {_outOfRangeThreshold}, firing RssiDropped");
-                        FireTrigger(ProximityTrigger.RssiDropped);
-                    }
-                    else
-                    {
-                        Console.WriteLine($"[ProximityMonitor] RSSI {smoothedRssi:F1} >= {_outOfRangeThreshold}, staying InRange");
-                    }
-                    break;
-
-                case ProximityState.OutOfRangePending:
-                    if (smoothedRssi > _inRangeThreshold)
-                    {
-                        System.Diagnostics.Debug.WriteLine($"[ProximityMonitor] RSSI {smoothedRssi:F1} > {_inRangeThreshold}, firing RssiRecovered");
-                        FireTrigger(ProximityTrigger.RssiRecovered);
-                    }
-                    else
-                    {
-                        System.Diagnostics.Debug.WriteLine($"[ProximityMonitor] RSSI {smoothedRssi:F1} <= {_inRangeThreshold}, staying {currentState}");
-                    }
-                    break;
-
-                case ProximityState.Countdown:
-                    if (smoothedRssi > _inRangeThreshold)
-                    {
-                        System.Diagnostics.Debug.WriteLine($"[ProximityMonitor] RSSI {smoothedRssi:F1} > {_inRangeThreshold}, firing RssiRecovered");
-                        FireTrigger(ProximityTrigger.RssiRecovered);
-                    }
-                    else
-                    {
-                        System.Diagnostics.Debug.WriteLine($"[ProximityMonitor] RSSI {smoothedRssi:F1} <= {_inRangeThreshold}, staying {currentState}");
-                    }
-                    break;
-
-                case ProximityState.Cancelled:
-                    // Cancelled transitions immediately to InRange via RssiRecovered
-                    if (smoothedRssi > _inRangeThreshold)
-                    {
-                        System.Diagnostics.Debug.WriteLine($"[ProximityMonitor] RSSI {smoothedRssi:F1} > {_inRangeThreshold}, firing RssiRecovered");
-                        FireTrigger(ProximityTrigger.RssiRecovered);
-                    }
-                    else
-                    {
-                        System.Diagnostics.Debug.WriteLine($"[ProximityMonitor] RSSI {smoothedRssi:F1} <= {_inRangeThreshold}, staying {currentState}");
-                    }
-                    break;
-
-                case ProximityState.Executing:
-                    System.Diagnostics.Debug.WriteLine("[ProximityMonitor] Ignoring RSSI update while executing command");
-                    break;
-
-                case ProximityState.OutOfRangeLatched:
-                    if (smoothedRssi > _inRangeThreshold)
-                    {
-                        System.Diagnostics.Debug.WriteLine($"[ProximityMonitor] RSSI {smoothedRssi:F1} > {_inRangeThreshold}, releasing out-of-range latch");
-                        FireTrigger(ProximityTrigger.RssiRecovered);
-                    }
-                    else
-                    {
-                        System.Diagnostics.Debug.WriteLine($"[ProximityMonitor] RSSI {smoothedRssi:F1} <= {_inRangeThreshold}, command already triggered; waiting for in-range reset");
-                    }
-                    break;
-            }
+            _state = _recoveredAddress is null ? ProximityState.OutOfRangeLatched : ProximityState.InRange;
+            _recoveredAddress = null;
+            ClearDeadlines();
         }
     }
 
-    /// <summary>
-    /// Signals that the command has completed execution.
-    /// Called externally after the command executor finishes.
-    /// </summary>
-    public void NotifyCommandCompleted()
+    private BeaconPresence GetPresence(Signal signal, long now) =>
+        signal.LastSeenUtc is not null
+            && _clock.GetElapsedTime(signal.ReceivedAt, now).TotalSeconds >= _config.MissingBeaconGraceSec
+                ? BeaconPresence.Missing : signal.Presence;
+
+    private ProximityDecision Transition(ProximityState state, int seconds = 0, ulong? recovered = null)
     {
-        lock (_lock)
-        {
-            System.Diagnostics.Debug.WriteLine($"[ProximityMonitor] NotifyCommandCompleted called, current state: {_stateMachine.State}");
-            if (_stateMachine.State == ProximityState.Executing)
-            {
-                System.Diagnostics.Debug.WriteLine("[ProximityMonitor] Firing CommandCompleted trigger");
-                FireTrigger(ProximityTrigger.CommandCompleted);
-            }
-            else
-            {
-                System.Diagnostics.Debug.WriteLine($"[ProximityMonitor] WARNING: NotifyCommandCompleted called but state is {_stateMachine.State}, not Executing");
-            }
-        }
+        _state = state;
+        return new(state, seconds, RecoveredAddress: recovered);
     }
 
-    private void FireTrigger(ProximityTrigger trigger)
+    private void Reset()
     {
-        if (_stateMachine.CanFire(trigger))
-        {
-            _stateMachine.Fire(trigger);
-        }
+        foreach (var signal in _signals.Values)
+            signal.Clear();
+        _readySince = _clock.GetTimestamp();
+        _recoveredAddress = null;
+        _state = ProximityState.WaitingForSignal;
+        ClearDeadlines();
     }
 
-    private void OnTransitioned(StateMachine<ProximityState, ProximityTrigger>.Transition transition)
+    private void ClearDeadlines()
     {
-        Console.WriteLine($"[ProximityMonitor] State transition: {transition.Source} -> {transition.Destination} (trigger: {transition.Trigger})");
-        
-        // Handle state entry logic here since OnEntry callbacks aren't working
-        switch (transition.Destination)
-        {
-            case ProximityState.InRange:
-                Console.WriteLine("[ProximityMonitor] Entered InRange - stopping all timers");
-                StopOutOfRangeTimer();
-                StopCountdownTimer();
-                break;
-                
-            case ProximityState.OutOfRangePending:
-                Console.WriteLine("[ProximityMonitor] Entered OutOfRangePending - starting timeout timer");
-                StartOutOfRangeTimer();
-                break;
-                
-            case ProximityState.Countdown:
-                Console.WriteLine("[ProximityMonitor] Entered Countdown - starting countdown timer");
-                StopOutOfRangeTimer();
-                StartCountdownTimer();
-                break;
-                
-            case ProximityState.Cancelled:
-                Console.WriteLine("[ProximityMonitor] Entered Cancelled - stopping countdown timer");
-                StopCountdownTimer();
-                // Immediately transition to InRange
-                FireTrigger(ProximityTrigger.RssiRecovered);
-                break;
-                
-            case ProximityState.Executing:
-                Console.WriteLine("[ProximityMonitor] Entered Executing - stopping countdown timer");
-                StopCountdownTimer();
-                break;
-
-            case ProximityState.OutOfRangeLatched:
-                Console.WriteLine("[ProximityMonitor] Entered OutOfRangeLatched - command already triggered; waiting for RSSI recovery");
-                StopOutOfRangeTimer();
-                StopCountdownTimer();
-                break;
-        }
-        
-        StateChanged?.Invoke(this, new ProximityStateChangedEventArgs
-        {
-            OldState = transition.Source,
-            NewState = transition.Destination
-        });
-    }
-
-    private void OnGracePeriodElapsed(object? sender, System.Timers.ElapsedEventArgs e)
-    {
-        lock (_lock)
-        {
-            System.Diagnostics.Debug.WriteLine("[ProximityMonitor] Grace period elapsed, monitor now active");
-            _gracePeriodActive = false;
-            DisposeTimer(ref _gracePeriodTimer);
-        }
-    }
-
-    private void OnOutOfRangeTimerElapsed(object? sender, System.Timers.ElapsedEventArgs e)
-    {
-        lock (_lock)
-        {
-            Console.WriteLine("[ProximityMonitor] OutOfRange timeout expired, firing TimeoutExpired trigger");
-            if (_stateMachine.State == ProximityState.OutOfRangePending)
-            {
-                Console.WriteLine("[ProximityMonitor] State is OutOfRangePending, firing TimeoutExpired");
-                FireTrigger(ProximityTrigger.TimeoutExpired);
-            }
-            else
-            {
-                Console.WriteLine($"[ProximityMonitor] WARNING: Timer elapsed but state is {_stateMachine.State}, not OutOfRangePending");
-            }
-        }
-    }
-
-    private void OnCountdownTimerElapsed(object? sender, System.Timers.ElapsedEventArgs e)
-    {
-        lock (_lock)
-        {
-            System.Diagnostics.Debug.WriteLine("[ProximityMonitor] Countdown timer elapsed, firing CountdownExpired trigger");
-        Console.WriteLine("[ProximityMonitor] Countdown timer elapsed, firing CountdownExpired trigger");
-            if (_stateMachine.State == ProximityState.Countdown)
-            {
-                FireTrigger(ProximityTrigger.CountdownExpired);
-            }
-        }
-    }
-
-    private void StartOutOfRangeTimer()
-    {
-        Console.WriteLine($"[ProximityMonitor] Starting OutOfRange timer for {_outOfRangeTimeoutSec} seconds");
-        StopOutOfRangeTimer();
-        _outOfRangeTimer = new System.Timers.Timer(_outOfRangeTimeoutSec * 1000);
-        _outOfRangeTimer.AutoReset = false;
-        _outOfRangeTimer.Elapsed += OnOutOfRangeTimerElapsed;
-        _outOfRangeTimer.Start();
-        Console.WriteLine("[ProximityMonitor] OutOfRange timer started");
-    }
-
-    private void StopOutOfRangeTimer()
-    {
-        DisposeTimer(ref _outOfRangeTimer);
-    }
-
-    private void StartCountdownTimer()
-    {
-        StopCountdownTimer();
-        _countdownTimer = new System.Timers.Timer(3000); // 3-second countdown
-        _countdownTimer.AutoReset = false;
-        _countdownTimer.Elapsed += OnCountdownTimerElapsed;
-        _countdownTimer.Start();
-    }
-
-    private void StopCountdownTimer()
-    {
-        DisposeTimer(ref _countdownTimer);
-    }
-
-    private void StopAllTimers()
-    {
-        DisposeTimer(ref _outOfRangeTimer);
-        DisposeTimer(ref _countdownTimer);
-        DisposeTimer(ref _gracePeriodTimer);
-    }
-
-    private void DisposeTimer(ref System.Timers.Timer? timer)
-    {
-        if (timer != null)
-        {
-            timer.Stop();
-            timer.Dispose();
-            timer = null;
-        }
-    }
-
-    public void Dispose()
-    {
-        if (_disposed) return;
-        _disposed = true;
-        StopAllTimers();
+        _awaySince = null;
+        _countdownSince = null;
     }
 }

@@ -145,6 +145,22 @@ public class ConfigManagerTests : IDisposable
         Assert.Equal("new corrupt content", File.ReadAllText(backupPath));
     }
 
+    [Fact]
+    public void Load_ReadError_DoesNotTreatFileAsMalformed()
+    {
+        Directory.CreateDirectory(_tempDirectory);
+        File.WriteAllText(_configFilePath, "{}");
+        using var lockStream = new FileStream(_configFilePath, FileMode.Open, FileAccess.Read, FileShare.None);
+        var manager = CreateConfigManager();
+
+        var loaded = manager.Load();
+
+        Assert.Equal(-70, loaded.InRangeThreshold);
+        Assert.False(File.Exists(_configFilePath + ".bak"));
+        Assert.Empty(_notificationService.WarningMessages);
+        Assert.Single(_notificationService.ErrorMessages);
+    }
+
     #endregion
 
     #region Missing Directory Creation (Requirement 11.5)
@@ -233,9 +249,8 @@ public class ConfigManagerTests : IDisposable
     #region I/O Error Retention of In-Memory Config (Requirement 11.7)
 
     [Fact]
-    public void Save_IoError_RetainsInMemoryConfig()
+    public void Save_ReplacementFailure_RetainsFileAndInMemoryConfig()
     {
-        // Arrange: Load a valid config first
         Directory.CreateDirectory(_tempDirectory);
         var originalConfig = new AppConfig
         {
@@ -243,82 +258,56 @@ public class ConfigManagerTests : IDisposable
             OutOfRangeThreshold = -65,
             CommandPreset = "MuteVolume"
         };
-        var jsonOptions = new JsonSerializerOptions
-        {
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-            WriteIndented = true
-        };
-        File.WriteAllText(_configFilePath, JsonSerializer.Serialize(originalConfig, jsonOptions));
+        File.WriteAllText(_configFilePath, JsonSerializer.Serialize(originalConfig));
 
         var manager = CreateConfigManager();
         manager.Load();
+        var originalJson = File.ReadAllText(_configFilePath);
+        using var lockStream = new FileStream(_configFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
 
-        // Now make the config file path point to a read-only file to cause I/O error
-        File.SetAttributes(_configFilePath, FileAttributes.ReadOnly);
-
-        var newConfig = new AppConfig
+        var saved = manager.Save(new AppConfig
         {
             InRangeThreshold = -55,
             OutOfRangeThreshold = -60,
-            CommandPreset = "CustomScript"
-        };
+            CommandPreset = "MuteVolume"
+        });
 
-        // Act
-        manager.Save(newConfig);
-
-        // Assert: in-memory config should still be the original loaded config
-        // (Save failed, so _currentConfig was not updated to newConfig)
+        Assert.False(saved);
+        Assert.Equal(originalJson, File.ReadAllText(_configFilePath));
         Assert.Equal(-60, manager.CurrentConfig.InRangeThreshold);
         Assert.Equal("MuteVolume", manager.CurrentConfig.CommandPreset);
-
-        // Cleanup: remove read-only attribute so temp dir can be deleted
-        File.SetAttributes(_configFilePath, FileAttributes.Normal);
     }
 
     [Fact]
-    public void Save_IoError_ShowsErrorNotification()
+    public void Save_ReplacementFailure_ShowsErrorNotification()
     {
-        // Arrange
         Directory.CreateDirectory(_tempDirectory);
         File.WriteAllText(_configFilePath, "{}");
-        File.SetAttributes(_configFilePath, FileAttributes.ReadOnly);
+        using var lockStream = new FileStream(_configFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
 
         var manager = CreateConfigManager();
-        var config = new AppConfig { InRangeThreshold = -55 };
+        var saved = manager.Save(new AppConfig());
 
-        // Act
-        manager.Save(config);
-
-        // Assert
+        Assert.False(saved);
         Assert.Single(_notificationService.ErrorMessages);
         Assert.Contains("save", _notificationService.ErrorMessages[0].Message, StringComparison.OrdinalIgnoreCase);
-
-        // Cleanup
-        File.SetAttributes(_configFilePath, FileAttributes.Normal);
     }
 
     [Fact]
-    public void Save_IoError_DoesNotFireConfigChangedEvent()
+    public void Save_ReplacementFailure_DoesNotFireConfigChangedEvent()
     {
-        // Arrange
         Directory.CreateDirectory(_tempDirectory);
         File.WriteAllText(_configFilePath, "{}");
-        File.SetAttributes(_configFilePath, FileAttributes.ReadOnly);
+        using var lockStream = new FileStream(_configFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
 
         var manager = CreateConfigManager();
-        bool eventFired = false;
+        var eventFired = false;
         manager.ConfigChanged += (_, _) => eventFired = true;
 
-        var config = new AppConfig { InRangeThreshold = -55 };
+        var saved = manager.Save(new AppConfig());
 
-        // Act
-        manager.Save(config);
-
-        // Assert
+        Assert.False(saved);
         Assert.False(eventFired, "ConfigChanged should not fire when save fails");
-
-        // Cleanup
-        File.SetAttributes(_configFilePath, FileAttributes.Normal);
     }
 
     [Fact]
