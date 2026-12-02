@@ -21,12 +21,16 @@ public partial class MainViewModel
     [ObservableProperty] private int _countdownSec;
     [ObservableProperty] private bool _startWithWindows;
     [ObservableProperty] private bool _useMultiDevice;
+    [ObservableProperty] private MultiDeviceRule _deviceRule;
     [ObservableProperty] private string _commandPreset = "LockWorkstation";
     [ObservableProperty] private string _executablePath = string.Empty;
     [ObservableProperty] private string _arguments = string.Empty;
     [ObservableProperty] private string _singleTargetName = "No single-device target selected";
+    [ObservableProperty] private string _manualDeviceName = string.Empty;
+    [ObservableProperty] private string _manualDeviceMac = string.Empty;
 
     public bool IsCustomCommand => CommandPreset == "CustomScript";
+    private bool TriggersOnAnyAway => _applied.UseMultiDevice && _applied.DeviceRule == MultiDeviceRule.Or;
 
     private void LoadConfiguration()
     {
@@ -42,6 +46,7 @@ public partial class MainViewModel
         CountdownSec = _applied.CountdownSec;
         StartWithWindows = _startupManager.IsStartupEnabled;
         UseMultiDevice = _applied.UseMultiDevice;
+        DeviceRule = _applied.DeviceRule;
         IsDarkMode = _applied.DarkMode;
         _customDraft = _applied.CustomCommand;
         CommandPreset = _applied.CommandPreset;
@@ -91,6 +96,7 @@ public partial class MainViewModel
             GracePeriodSec = GracePeriodSec,
             MissingBeaconGraceSec = MissingBeaconGraceSec,
             CountdownSec = CountdownSec,
+            DeviceRule = DeviceRule,
             DarkMode = IsDarkMode,
             StartWithWindows = StartWithWindows,
             CommandPreset = CommandPreset,
@@ -110,33 +116,61 @@ public partial class MainViewModel
     {
         if (device is null)
             return;
-        if (TrustedDevices.Any(item => item.BluetoothAddress == device.BluetoothAddress))
+        TryAddTrustedDevice(device.Name, device.BluetoothAddress);
+    }
+
+    [RelayCommand]
+    private void AddManualDevice()
+    {
+        var name = ManualDeviceName.Trim();
+        if (name.Length == 0)
         {
-            ValidationError = $"{device.Name} is already trusted.";
+            ValidationError = "Enter a name for the trusted device.";
             return;
+        }
+        if (!BluetoothAddressFormatter.TryParse(ManualDeviceMac, out var address) || address is 0 or 0xFFFFFFFFFFFF)
+        {
+            ValidationError = "Enter a Bluetooth MAC address, e.g. 22:22:73:49:80:B9.";
+            return;
+        }
+        if (!TryAddTrustedDevice(name, address))
+            return;
+
+        ManualDeviceName = string.Empty;
+        ManualDeviceMac = string.Empty;
+    }
+
+    private bool TryAddTrustedDevice(string name, ulong address)
+    {
+        if (TrustedDevices.Any(item => item.BluetoothAddress == address))
+        {
+            ValidationError = $"{BluetoothAddressFormatter.Format(address)} is already trusted.";
+            return false;
         }
         if (TrustedDevices.Count >= 10)
         {
             ValidationError = "You can trust at most 10 devices.";
-            return;
+            return false;
         }
 
+        var mac = BluetoothAddressFormatter.Format(address);
         var candidate = _applied with
         {
-            TrustedDevices = [.. _applied.TrustedDevices, new TrustedDeviceConfig { Name = device.Name, MacAddress = device.MacAddress }],
-            SingleTargetMac = _applied.SingleTargetMac ?? device.MacAddress
+            TrustedDevices = [.. _applied.TrustedDevices, new TrustedDeviceConfig { Name = name, MacAddress = mac }],
+            SingleTargetMac = _applied.SingleTargetMac ?? mac
         };
         if (!TryCommit(candidate))
-            return;
+            return false;
 
         TrustedDevices.Add(new TrustedDevice
         {
-            Name = device.Name,
-            MacAddress = device.MacAddress,
-            BluetoothAddress = device.BluetoothAddress
+            Name = name,
+            MacAddress = mac,
+            BluetoothAddress = address
         });
         ApplyMonitoringSettings("Trusted devices changed; waiting for fresh beacons.");
-        AddLog($"Added {device.Name} to trusted devices.");
+        AddLog($"Added {name} to trusted devices.");
+        return true;
     }
 
     [RelayCommand]
@@ -244,7 +278,8 @@ public partial class MainViewModel
         _rssiSmoother.ResetAll();
         _monitor.Configure(new ProximityConfig(
             _applied.InRangeThreshold, _applied.OutOfRangeThreshold, _applied.OutOfRangeTimeoutSec,
-            _applied.GracePeriodSec, _applied.MissingBeaconGraceSec, _applied.CountdownSec),
+            _applied.GracePeriodSec, _applied.MissingBeaconGraceSec, _applied.CountdownSec,
+            TriggersOnAnyAway ? MultiDeviceRule.Or : MultiDeviceRule.And),
             _targets.Select(device => device.BluetoothAddress));
         _bleScanner.SetTrustedDevices(_targets);
     }

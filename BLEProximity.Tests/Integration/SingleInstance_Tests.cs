@@ -290,7 +290,7 @@ public class SingleInstance_Tests : IDisposable
             var proximityMonitor = new ProximityMonitor();
             proximityMonitor.Configure(new Models.ProximityConfig(
                 config.InRangeThreshold, config.OutOfRangeThreshold, config.OutOfRangeTimeoutSec,
-                config.GracePeriodSec, config.MissingBeaconGraceSec, config.CountdownSec), []);
+                config.GracePeriodSec, config.MissingBeaconGraceSec, config.CountdownSec, config.DeviceRule), []);
             Assert.Equal(Models.ProximityState.Idle, proximityMonitor.Evaluate().State);
         }
         finally

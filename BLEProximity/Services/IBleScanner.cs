@@ -18,6 +18,8 @@ public interface IBleScanner : IDisposable
     ObservableCollection<ScannedDevice> ScannedDevices { get; }
     bool IsScanning { get; }
     bool IsDiscoveryActive { get; }
+    TimeSpan DiscoveryTimeRemaining { get; }
+    string? ScannerIssue { get; }
     event EventHandler<BleAdvertisementReceivedEventArgs>? AdvertisementReceived;
     event EventHandler? ScanningStateChanged;
     event EventHandler? DevicesChanged;

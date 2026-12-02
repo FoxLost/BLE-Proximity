@@ -54,6 +54,7 @@ public static class AppConfigValidation
 
         return config with
         {
+            DeviceRule = Enum.IsDefined(config.DeviceRule) ? config.DeviceRule : MultiDeviceRule.And,
             SingleTargetMac = singleTargetMac,
             TrustedDevices = trustedDevices,
             InRangeThreshold = thresholdsAreSane ? config.InRangeThreshold : DefaultInRangeThreshold,
@@ -92,6 +93,8 @@ public static class AppConfigValidation
             return "Missing-beacon grace period must be between 1 and 30 seconds.";
         if (config.CountdownSec is < 1 or > 30)
             return "Countdown must be between 1 and 30 seconds.";
+        if (!Enum.IsDefined(config.DeviceRule))
+            return "Choose AND or OR for the multi-device rule.";
         if (config.TrustedDevices is null || config.TrustedDevices.Count > 10)
             return "At most 10 trusted devices may be configured.";
         if (string.IsNullOrWhiteSpace(config.CommandPreset))

@@ -4,6 +4,7 @@ public record class AppConfig
 {
     public bool StartWithWindows { get; set; } = false;
     public bool UseMultiDevice { get; set; } = false;
+    public MultiDeviceRule DeviceRule { get; set; } = MultiDeviceRule.And;
     public bool DarkMode { get; set; } = false;
     public string? SingleTargetMac { get; set; }
     public List<TrustedDeviceConfig> TrustedDevices { get; set; } = new();

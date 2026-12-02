@@ -18,7 +18,6 @@ public partial class MainViewModel
     private bool _systemSuspended;
     private long _lastTick;
     private long _lastDiagnosticTick;
-    private long _discoveryStarted;
     private ProximityDecision _decision = new(ProximityState.Idle);
     private string _lastCancellation = "None";
     private CancellationTokenSource? _actionCancellation;
@@ -88,7 +87,7 @@ public partial class MainViewModel
             _monitor.SetScannerAvailable(scannerAvailable);
         }
 
-        UpdateDiscovery(now);
+        UpdateDiscovery();
         var previous = _decision;
         var next = _monitor.Evaluate(_actionCancellation is not null);
         _decision = next;
@@ -104,9 +103,12 @@ public partial class MainViewModel
         }
         if (next.State == ProximityState.Countdown && previous.State != ProximityState.Countdown)
         {
-            var label = _targets.Length == 1 ? _targets[0].Name : $"All {_targets.Length} monitored devices";
-            if (!IsExecutionPaused && !SimulationMode)
-                _toastNotifier.ShowCountdownToast(label, _applied.CommandPreset, _applied.CountdownSec);
+            var label = _targets.Length == 1 ? _targets[0].Name
+                : TriggersOnAnyAway ? GetDiagnosticBeacon().Device?.Name ?? "A monitored device"
+                : $"All {_targets.Length} monitored devices";
+            if (!IsExecutionPaused
+                && _toastNotifier.ShowCountdownToast(label, _applied.CommandPreset, _applied.CountdownSec, SimulationMode) is { } error)
+                AddLog(error);
             AddLog($"{label}: out of range. Countdown started ({_applied.CountdownSec}s).");
         }
         if (next.Execute)
@@ -119,6 +121,13 @@ public partial class MainViewModel
             _lastDiagnosticTick = now;
             PresentDiagnostics();
         }
+    }
+
+    [RelayCommand]
+    private void TestNotification()
+    {
+        var error = _toastNotifier.ShowTestToast();
+        AddLog(error ?? "Test notification submitted. If there is no banner, check Windows Notification Center and Do not disturb.");
     }
 
     private async Task RunActionAsync()
@@ -191,18 +200,24 @@ public partial class MainViewModel
     private void PresentDiagnostics()
     {
         var adapter = _systemSuspended ? "Monitoring suspended"
-            : _scannerAvailable ? "BLE scanner running" : "BLE scanner unavailable (retrying)";
+            : _scannerAvailable ? "BLE scanner running"
+            : _bleScanner.ScannerIssue is { } issue ? $"{issue} (retrying)" : "Starting BLE scanner";
         var stage = _decision.State switch
         {
             ProximityState.Idle => "No trusted devices selected",
             ProximityState.ScannerUnavailable => "Monitoring inactive",
-            ProximityState.WaitingForSignal => "Waiting for a usable signal from each target",
+            ProximityState.WaitingForSignal => TriggersOnAnyAway
+                ? "Waiting for usable signals from monitored devices" : "Waiting for a usable signal from each target",
             ProximityState.GracePeriod => "Startup / resume grace period",
             ProximityState.InRange => "In range",
-            ProximityState.OutOfRangePending => "All monitored devices away; waiting for timeout",
+            ProximityState.OutOfRangePending => TriggersOnAnyAway
+                ? "At least one monitored device away; waiting for timeout"
+                : "All monitored devices away; waiting for timeout",
             ProximityState.Countdown => $"Countdown: {_decision.SecondsRemaining}s",
             ProximityState.Executing => "Handling out-of-range action",
-            ProximityState.OutOfRangeLatched => "Action handled; waiting for a device to return",
+            ProximityState.OutOfRangeLatched => TriggersOnAnyAway
+                ? "Action handled; waiting for all away devices to return"
+                : "Action handled; waiting for a device to return",
             _ => _decision.State.ToString()
         };
         if (SimulationMode)
@@ -235,11 +250,14 @@ public partial class MainViewModel
         TrustedDevice? best = null;
         BeaconStatus status = default;
         var priority = -1;
+        var preferAway = TriggersOnAnyAway && (_decision.State is ProximityState.OutOfRangePending
+            or ProximityState.Countdown or ProximityState.Executing or ProximityState.OutOfRangeLatched);
         foreach (var device in _targets)
         {
             var beacon = _monitor.GetBeaconStatus(device.BluetoothAddress);
             var score = beacon.Presence switch
             {
+                BeaconPresence.Weak or BeaconPresence.Missing when preferAway => 3,
                 BeaconPresence.InRange => 2,
                 BeaconPresence.NotSeen or BeaconPresence.Uncertain => 1,
                 _ => 0
@@ -268,24 +286,27 @@ public partial class MainViewModel
     {
         if (_systemSuspended)
             return;
-        _discoveryStarted = Stopwatch.GetTimestamp();
         _bleScanner.StartDiscovery(DiscoveryDuration);
-        UpdateDiscovery(_discoveryStarted);
+        UpdateDiscovery();
     }
 
     [RelayCommand]
     private void StopDeviceScan()
     {
         _bleScanner.StopDiscovery();
-        UpdateDiscovery(Stopwatch.GetTimestamp());
+        UpdateDiscovery();
     }
 
-    private void UpdateDiscovery(long now)
+    private void UpdateDiscovery()
     {
-        IsDeviceScanActive = _bleScanner.IsDiscoveryActive;
-        DeviceScanStatusText = IsDeviceScanActive
-            ? $"Scanning nearby BLE devices: {Math.Max(0, Math.Ceiling((DiscoveryDuration - Stopwatch.GetElapsedTime(_discoveryStarted, now)).TotalSeconds))}s left."
-            : _bleScanner.IsScanning ? "Monitoring trusted devices only." : "Waiting for the Bluetooth adapter.";
+        var remaining = _bleScanner.DiscoveryTimeRemaining;
+        IsDeviceScanActive = remaining > TimeSpan.Zero;
+        DeviceScanStatusText = _systemSuspended ? "Bluetooth scanning suspended."
+            : _bleScanner.IsDiscoveryActive && IsDeviceScanActive
+                ? $"Scanning nearby BLE devices: {Math.Ceiling(remaining.TotalSeconds)}s left."
+            : IsDeviceScanActive ? _bleScanner.ScannerIssue ?? "Waiting for the Bluetooth scanner to start."
+            : _bleScanner.IsScanning ? "Monitoring trusted devices only."
+            : _bleScanner.ScannerIssue ?? "Starting the Bluetooth scanner.";
     }
 
     [RelayCommand]

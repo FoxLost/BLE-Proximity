@@ -91,11 +91,13 @@ public sealed class ProximityMonitor(TimeProvider? timeProvider = null)
             signal.LastSeenUtc = timestampUtc;
             signal.Rssi = rssi;
 
-            // A recovery between polls must still invalidate a pending deadline.
-            if (signal.Presence == BeaconPresence.InRange
-                && _state is ProximityState.OutOfRangePending or ProximityState.Countdown
+            // Remember when the rule becomes false, even if another device leaves before the next poll.
+            if (_recoveredAddress is null
+                && signal.Presence == BeaconPresence.InRange && IsAway(previous)
+                && (_state is ProximityState.OutOfRangePending or ProximityState.Countdown
                     or ProximityState.Executing or ProximityState.OutOfRangeLatched)
-                _recoveredAddress ??= address;
+                && (_config.DeviceRule != MultiDeviceRule.Or || !IsTriggerConditionMet(now, out _)))
+                _recoveredAddress = address;
         }
     }
 
@@ -132,16 +134,7 @@ public sealed class ProximityMonitor(TimeProvider? timeProvider = null)
                 ClearDeadlines();
             }
 
-            var allAway = true;
-            var anyNear = false;
-            foreach (var signal in _signals.Values)
-            {
-                var presence = GetPresence(signal, now);
-                allAway &= presence is BeaconPresence.Weak or BeaconPresence.Missing;
-                anyNear |= presence == BeaconPresence.InRange;
-            }
-
-            if (!allAway)
+            if (!IsTriggerConditionMet(now, out var anyNear))
             {
                 ClearDeadlines();
                 return Transition(anyNear ? ProximityState.InRange : ProximityState.WaitingForSignal,
@@ -177,6 +170,24 @@ public sealed class ProximityMonitor(TimeProvider? timeProvider = null)
             ClearDeadlines();
         }
     }
+
+    private bool IsTriggerConditionMet(long now, out bool anyNear)
+    {
+        var allAway = true;
+        var anyAway = false;
+        anyNear = false;
+        foreach (var signal in _signals.Values)
+        {
+            var presence = GetPresence(signal, now);
+            var away = IsAway(presence);
+            allAway &= away;
+            anyAway |= away;
+            anyNear |= presence == BeaconPresence.InRange;
+        }
+        return _config.DeviceRule == MultiDeviceRule.Or ? anyAway : allAway;
+    }
+
+    private static bool IsAway(BeaconPresence presence) => presence is BeaconPresence.Weak or BeaconPresence.Missing;
 
     private BeaconPresence GetPresence(Signal signal, long now) =>
         signal.LastSeenUtc is not null

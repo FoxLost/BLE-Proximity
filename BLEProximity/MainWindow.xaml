@@ -4,6 +4,7 @@
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:helpers="clr-namespace:BLEProximity.Helpers"
+        xmlns:models="clr-namespace:BLEProximity.Models"
         mc:Ignorable="d"
         Title="BLE Proximity"
         Height="720"
@@ -35,6 +36,8 @@
         <SolidColorBrush x:Key="AccentDarkBrush" Color="#1D4ED8"/>
         <SolidColorBrush x:Key="DangerTextBrush" Color="#B91C1C"/>
         <SolidColorBrush x:Key="SelectionBrush" Color="#DBEAFE"/>
+        <SolidColorBrush x:Key="RowHoverBrush" Color="#EDF4FC"/>
+        <SolidColorBrush x:Key="RowSelectionForegroundBrush" Color="#102B4E"/>
 
         <Style TargetType="TextBlock">
             <Setter Property="Foreground" Value="{DynamicResource PrimaryTextBrush}"/>
@@ -224,13 +227,31 @@
         <Style TargetType="TabControl">
             <Setter Property="Background" Value="Transparent"/>
             <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TabControl">
+                        <Grid KeyboardNavigation.TabNavigation="Local">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*"/>
+                            </Grid.RowDefinitions>
+                            <WrapPanel IsItemsHost="True" Margin="0,0,0,6"
+                                       KeyboardNavigation.TabIndex="1" KeyboardNavigation.TabNavigation="Once"
+                                       KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                            <ContentPresenter x:Name="PART_SelectedContentHost" Grid.Row="1"
+                                              ContentSource="SelectedContent" KeyboardNavigation.TabIndex="2"
+                                              KeyboardNavigation.DirectionalNavigation="Contained"/>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
         </Style>
 
         <Style TargetType="TabItem">
             <Setter Property="Foreground" Value="{DynamicResource PrimaryTextBrush}"/>
             <Setter Property="Background" Value="{DynamicResource SubtleBackgroundBrush}"/>
             <Setter Property="Padding" Value="12,7"/>
-            <Setter Property="Margin" Value="0,0,4,0"/>
+            <Setter Property="Margin" Value="0,0,6,4"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="TabItem">
@@ -246,12 +267,16 @@
                                               VerticalAlignment="Center"/>
                         </Border>
                         <ControlTemplate.Triggers>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="TabChrome" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                            </Trigger>
                             <Trigger Property="IsMouseOver" Value="True">
                                 <Setter TargetName="TabChrome" Property="Background" Value="{DynamicResource SelectionBrush}"/>
                             </Trigger>
                             <Trigger Property="IsSelected" Value="True">
                                 <Setter TargetName="TabChrome" Property="Background" Value="{DynamicResource AccentBrush}"/>
                                 <Setter Property="Foreground" Value="White"/>
+                                <Setter TargetName="TabChrome" Property="BorderBrush" Value="{DynamicResource AccentDarkBrush}"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -281,12 +306,44 @@
 
         <Style TargetType="DataGridCell">
             <Setter Property="Foreground" Value="{DynamicResource PrimaryTextBrush}"/>
+            <Setter Property="Background" Value="Transparent"/>
             <Setter Property="BorderBrush" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="DataGridCell">
+                        <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}" Padding="3,1">
+                            <ContentPresenter VerticalAlignment="Center" SnapsToDevicePixels="{TemplateBinding SnapsToDevicePixels}"/>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsSelected" Value="True">
+                    <Setter Property="Foreground" Value="{DynamicResource RowSelectionForegroundBrush}"/>
+                </Trigger>
+                <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                </Trigger>
+            </Style.Triggers>
         </Style>
 
-        <Style x:Key="RssiRowStyle" TargetType="DataGridRow">
-            <Setter Property="Background" Value="{Binding SmoothedRssi, Converter={StaticResource RssiToColorConverter}}"/>
+        <Style TargetType="DataGridRow">
             <Setter Property="Foreground" Value="{DynamicResource PrimaryTextBrush}"/>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource RowHoverBrush}"/>
+                </Trigger>
+                <Trigger Property="IsSelected" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource SelectionBrush}"/>
+                    <Setter Property="Foreground" Value="{DynamicResource RowSelectionForegroundBrush}"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style x:Key="RssiRowStyle" TargetType="DataGridRow" BasedOn="{StaticResource {x:Type DataGridRow}}">
+            <Setter Property="Background" Value="{Binding SmoothedRssi, Converter={StaticResource RssiToColorConverter}}"/>
         </Style>
 
         <Style TargetType="ListBox">
@@ -351,7 +408,7 @@
                 <Grid.RowDefinitions>
                     <RowDefinition Height="1.35*"/>
                     <RowDefinition Height="12"/>
-                    <RowDefinition Height="1*"/>
+                    <RowDefinition Height="1*" MinHeight="232"/>
                 </Grid.RowDefinitions>
 
                 <Border Grid.Row="0" Style="{StaticResource PanelStyle}">
@@ -398,10 +455,10 @@
                                 </ContextMenu>
                             </DataGrid.ContextMenu>
                             <DataGrid.Columns>
-                                <DataGridTextColumn Header="Name" Binding="{Binding Name}" Width="*" MinWidth="130"/>
-                                <DataGridTextColumn Header="MAC Address" Binding="{Binding MacAddress}" Width="132"/>
-                                <DataGridTextColumn Header="Raw" Binding="{Binding RawRssi, StringFormat={}{0:F0} dBm}" Width="82"/>
-                                <DataGridTextColumn Header="Smoothed" Binding="{Binding SmoothedRssi, StringFormat={}{0:F1} dBm}" Width="96"/>
+                                <DataGridTextColumn Header="Name" Binding="{Binding Name}" Width="*" MinWidth="110"/>
+                                <DataGridTextColumn Header="MAC Address" Binding="{Binding MacAddress}" Width="126"/>
+                                <DataGridTextColumn Header="Raw" Binding="{Binding RawRssi, StringFormat={}{0:F0} dBm}" Width="62"/>
+                                <DataGridTextColumn Header="Smoothed" Binding="{Binding SmoothedRssi, StringFormat={}{0:F1} dBm}" Width="82"/>
                                 <DataGridTextColumn Header="Seen (local)" Binding="{Binding LastSeen, Converter={StaticResource UtcToLocalTimeConverter}}" Width="92"/>
                             </DataGrid.Columns>
                         </DataGrid>
@@ -413,6 +470,7 @@
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="*"/>
+                            <RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
 
                         <StackPanel Grid.Row="0" Margin="0,0,0,10">
@@ -451,6 +509,34 @@
                                 <DataGridTextColumn Header="MAC Address" Binding="{Binding MacAddress}" Width="180"/>
                             </DataGrid.Columns>
                         </DataGrid>
+
+                        <StackPanel Grid.Row="2" Margin="0,10,0,0">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Margin="0,0,8,0">
+                                    <Label Content="Device name" Target="{Binding ElementName=ManualDeviceNameInput}"
+                                           Foreground="{DynamicResource TextMutedBrush}" Padding="0,0,0,4"/>
+                                    <TextBox x:Name="ManualDeviceNameInput" Text="{Binding ManualDeviceName, UpdateSourceTrigger=PropertyChanged}"/>
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Margin="0,0,8,0">
+                                    <Label Content="Bluetooth MAC" Target="{Binding ElementName=ManualDeviceMacInput}"
+                                           Foreground="{DynamicResource TextMutedBrush}" Padding="0,0,0,4"/>
+                                    <TextBox x:Name="ManualDeviceMacInput" Text="{Binding ManualDeviceMac, UpdateSourceTrigger=PropertyChanged}">
+                                        <TextBox.InputBindings>
+                                            <KeyBinding Key="Enter" Command="{Binding AddManualDeviceCommand}"/>
+                                        </TextBox.InputBindings>
+                                    </TextBox>
+                                </StackPanel>
+                                <Button Grid.Column="2" Content="Add Device" Command="{Binding AddManualDeviceCommand}"
+                                        VerticalAlignment="Bottom"/>
+                            </Grid>
+                            <TextBlock Text="Manual entries require BLE advertisements before they can be monitored."
+                                       TextWrapping="Wrap" Style="{StaticResource MutedTextStyle}" Margin="0,5,0,0"/>
+                        </StackPanel>
                     </Grid>
                 </Border>
             </Grid>
@@ -517,6 +603,14 @@
                                 <Border Background="{DynamicResource SubtleBackgroundBrush}" BorderBrush="{DynamicResource PanelBorderBrush}" BorderThickness="1" CornerRadius="8" Padding="10">
                                     <StackPanel>
                                         <CheckBox Content="Multi-device mode" IsChecked="{Binding UseMultiDevice}" Margin="0,0,0,8" Command="{Binding ToggleMultiDeviceCommand}"/>
+                                        <StackPanel IsEnabled="{Binding UseMultiDevice}" Margin="0,0,0,8">
+                                            <TextBlock Text="Multi-device lock rule" Style="{StaticResource MutedTextStyle}" Margin="0,0,0,4"/>
+                                            <ComboBox AutomationProperties.Name="Multi-device lock rule"
+                                                      SelectedValuePath="Tag" SelectedValue="{Binding DeviceRule, Mode=TwoWay}">
+                                                <ComboBoxItem Content="AND — all devices away" Tag="{x:Static models:MultiDeviceRule.And}"/>
+                                                <ComboBoxItem Content="OR — any device away" Tag="{x:Static models:MultiDeviceRule.Or}"/>
+                                            </ComboBox>
+                                        </StackPanel>
                                         <TextBlock Text="{Binding SingleTargetName, StringFormat='Single-device target: {0}'}"
                                                    Style="{StaticResource MutedTextStyle}" TextWrapping="Wrap" Margin="0,0,0,8"/>
                                         <CheckBox Content="Start with Windows" IsChecked="{Binding StartWithWindows}" Margin="0,0,0,8" Command="{Binding ToggleStartupCommand}"/>
@@ -569,11 +663,19 @@
                     </TabItem>
 
                     <TabItem Header="Log">
-                        <Grid Margin="0,12,0,0">
-                            <ListBox x:Name="LogListBox" ItemsSource="{Binding LogEntries}" FontFamily="Consolas" FontSize="11" BorderThickness="0">
+                        <Grid Margin="0,6,0,0">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*"/>
+                            </Grid.RowDefinitions>
+                            <Button Content="Test Desktop Notification" Command="{Binding TestNotificationCommand}"
+                                    HorizontalAlignment="Left" Margin="0,0,0,8"/>
+                            <ListBox Grid.Row="1" x:Name="LogListBox" ItemsSource="{Binding LogEntries}"
+                                     FontFamily="Consolas" FontSize="11" BorderThickness="0"
+                                     ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                                 <ListBox.ItemTemplate>
                                     <DataTemplate>
-                                        <TextBlock Text="{Binding}" TextWrapping="NoWrap"/>
+                                        <TextBlock Text="{Binding}" TextWrapping="Wrap"/>
                                     </DataTemplate>
                                 </ListBox.ItemTemplate>
                             </ListBox>

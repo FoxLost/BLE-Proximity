@@ -6,4 +6,5 @@ public sealed record ProximityConfig(
     int OutOfRangeTimeoutSec = 10,
     int GracePeriodSec = 5,
     int MissingBeaconGraceSec = 3,
-    int CountdownSec = 3);
+    int CountdownSec = 3,
+    MultiDeviceRule DeviceRule = MultiDeviceRule.And);

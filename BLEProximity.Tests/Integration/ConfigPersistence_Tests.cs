@@ -103,6 +103,7 @@ public class ConfigPersistence_Tests : IDisposable
         {
             StartWithWindows = true,
             UseMultiDevice = true,
+            DeviceRule = MultiDeviceRule.Or,
             DarkMode = true,
             SingleTargetMac = "AABBCCDDEEFF",
             TrustedDevices = new List<TrustedDeviceConfig>
@@ -136,6 +137,7 @@ public class ConfigPersistence_Tests : IDisposable
         // Assert: all fields match what was written
         Assert.True(loaded.StartWithWindows);
         Assert.True(loaded.UseMultiDevice);
+        Assert.Equal(MultiDeviceRule.Or, loaded.DeviceRule);
         Assert.True(loaded.DarkMode);
         Assert.Equal("AABBCCDDEEFF", loaded.SingleTargetMac);
         Assert.Equal(2, loaded.TrustedDevices.Count);
@@ -154,6 +156,20 @@ public class ConfigPersistence_Tests : IDisposable
         Assert.Equal(10, loaded.GracePeriodSec);
         Assert.Equal(4, loaded.MissingBeaconGraceSec);
         Assert.Equal(8, loaded.CountdownSec);
+    }
+
+    [Theory]
+    [InlineData("{\"useMultiDevice\":true}")]
+    [InlineData("{\"useMultiDevice\":true,\"deviceRule\":99}")]
+    public void Load_MissingOrUnknownRuleKeepsAndAndPreservesMultiDevice(string json)
+    {
+        Directory.CreateDirectory(_tempDirectory);
+        File.WriteAllText(_configFilePath, json);
+
+        var config = CreateConfigManager().Load();
+
+        Assert.True(config.UseMultiDevice);
+        Assert.Equal(MultiDeviceRule.And, config.DeviceRule);
     }
 
     [Fact]
@@ -225,6 +241,7 @@ public class ConfigPersistence_Tests : IDisposable
         {
             StartWithWindows = true,
             UseMultiDevice = true,
+            DeviceRule = MultiDeviceRule.Or,
             DarkMode = true,
             SingleTargetMac = "FFEEDDCCBBAA",
             TrustedDevices = new List<TrustedDeviceConfig>
@@ -252,6 +269,7 @@ public class ConfigPersistence_Tests : IDisposable
         // Assert: all fields preserved
         Assert.Equal(config.StartWithWindows, loaded.StartWithWindows);
         Assert.Equal(config.UseMultiDevice, loaded.UseMultiDevice);
+        Assert.Equal(config.DeviceRule, loaded.DeviceRule);
         Assert.Equal(config.DarkMode, loaded.DarkMode);
         Assert.Equal(config.SingleTargetMac, loaded.SingleTargetMac);
         Assert.Equal(config.TrustedDevices.Count, loaded.TrustedDevices.Count);

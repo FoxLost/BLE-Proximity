@@ -2,7 +2,7 @@ namespace BLEProximity.Services;
 
 public interface IToastNotifier
 {
-    void ShowCountdownToast(string deviceName, string command, int countdownSeconds);
+    string? ShowCountdownToast(string deviceName, string command, int countdownSeconds, bool simulation);
+    string? ShowTestToast();
     void DismissCountdownToast();
-    bool IsToastVisible { get; }
 }

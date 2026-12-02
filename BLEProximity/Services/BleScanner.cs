@@ -18,6 +18,7 @@ public sealed class BleScanner : IBleScanner
     private static readonly TimeSpan CleanupInterval = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan StaleDeviceThreshold = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan RetryInterval = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan StartupTimeout = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan UnknownNameTtl = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan NameCacheTtl = TimeSpan.FromMinutes(30);
     private const int MaximumNameCacheEntries = 512;
@@ -25,19 +26,25 @@ public sealed class BleScanner : IBleScanner
 
     private readonly IRssiSmoother _rssiSmoother;
     private readonly Dispatcher _dispatcher;
+    private readonly Func<IBleAdvertisementWatcher> _createWatcher;
+    private readonly TimeProvider _clock;
     private readonly object _gate = new();
     private readonly ScannedDeviceBatch _deviceBatch;
     private readonly SemaphoreSlim _nameLookupSlots = new(4, 4);
     private readonly ConcurrentDictionary<ulong, byte> _pendingNameResolutions = new();
     private readonly ConcurrentDictionary<ulong, NameCacheEntry> _resolvedNames = new();
 
-    private BluetoothLEAdvertisementWatcher? _watcher;
+    private IBleAdvertisementWatcher? _watcher;
+    private DispatcherTimer? _startupTimer;
+    private long _startedAt;
+    private string? _scannerIssue;
     private DispatcherTimer? _batchTimer;
     private DispatcherTimer? _cleanupTimer;
     private DispatcherTimer? _discoveryTimer;
     private DispatcherTimer? _retryTimer;
     private Dictionary<ulong, string> _trustedDeviceNames = new();
-    private DateTime _discoveryDeadlineUtc;
+    private DateTimeOffset _discoveryDeadline;
+    private TimeSpan? _requestedDiscoveryDuration;
     private long _session;
     private int _isScanning;
     private int _isDiscoveryActive;
@@ -47,15 +54,36 @@ public sealed class BleScanner : IBleScanner
     public BleScanner(
         IRssiSmoother rssiSmoother,
         Dispatcher dispatcher)
+        : this(rssiSmoother, dispatcher, static () => new BleAdvertisementWatcher(), TimeProvider.System)
+    {
+    }
+
+    internal BleScanner(IRssiSmoother rssiSmoother, Dispatcher dispatcher,
+        Func<IBleAdvertisementWatcher> createWatcher, TimeProvider clock)
     {
         _rssiSmoother = rssiSmoother ?? throw new ArgumentNullException(nameof(rssiSmoother));
         _dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
+        _createWatcher = createWatcher;
+        _clock = clock;
         _deviceBatch = new ScannedDeviceBatch(ScannedDevices);
     }
 
     public ObservableCollection<ScannedDevice> ScannedDevices { get; } = new();
     public bool IsScanning => Volatile.Read(ref _isScanning) != 0;
     public bool IsDiscoveryActive => Volatile.Read(ref _isDiscoveryActive) != 0;
+    public string? ScannerIssue => Volatile.Read(ref _scannerIssue);
+
+    public TimeSpan DiscoveryTimeRemaining
+    {
+        get
+        {
+            lock (_gate)
+            {
+                var remaining = _discoveryDeadline - _clock.GetUtcNow();
+                return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+            }
+        }
+    }
 
     public event EventHandler<BleAdvertisementReceivedEventArgs>? AdvertisementReceived;
     public event EventHandler? ScanningStateChanged;
@@ -76,7 +104,8 @@ public sealed class BleScanner : IBleScanner
         {
             _shouldRun = false;
             _session++;
-            _discoveryDeadlineUtc = default;
+            _discoveryDeadline = default;
+            _requestedDiscoveryDuration = null;
         }
 
         SetScanning(false);
@@ -95,21 +124,26 @@ public sealed class BleScanner : IBleScanner
         lock (_gate)
         {
             _shouldRun = true;
-            _discoveryDeadlineUtc = DateTime.UtcNow + duration;
+            _discoveryDeadline = _clock.GetUtcNow() + duration;
+            _requestedDiscoveryDuration = duration;
         }
 
         RunOnDispatcher(() =>
         {
             StartCore();
-            ConfigureDiscoveryTimer();
-            SetDiscoveryActive(IsScanning);
+            ResumeDiscoveryIfRequested();
+            if (!IsDiscoveryActive)
+                ConfigureDiscoveryTimer();
         });
     }
 
     public void StopDiscovery()
     {
         lock (_gate)
-            _discoveryDeadlineUtc = default;
+        {
+            _discoveryDeadline = default;
+            _requestedDiscoveryDuration = null;
+        }
         SetDiscoveryActive(false);
         RunOnDispatcher(() =>
         {
@@ -154,77 +188,124 @@ public sealed class BleScanner : IBleScanner
 
     private void StartCore()
     {
-        if (_disposed || IsScanning)
-            return;
-
         lock (_gate)
         {
-            if (!_shouldRun)
+            if (!_shouldRun || _disposed || _watcher is not null)
                 return;
         }
 
-        BluetoothLEAdvertisementWatcher? watcher = null;
+        IBleAdvertisementWatcher? watcher = null;
         try
         {
-            watcher = new BluetoothLEAdvertisementWatcher
-            {
-                ScanningMode = BluetoothLEScanningMode.Passive
-            };
+            watcher = _createWatcher();
             watcher.Received += OnAdvertisementReceived;
             watcher.Stopped += OnWatcherStopped;
 
+            bool shouldStart;
             lock (_gate)
             {
-                if (!_shouldRun || _disposed)
+                shouldStart = _shouldRun && !_disposed;
+                if (shouldStart)
                 {
-                    watcher.Received -= OnAdvertisementReceived;
-                    watcher.Stopped -= OnWatcherStopped;
-                    return;
+                    _watcher = watcher;
+                    _session++;
+                    _startedAt = _clock.GetTimestamp();
                 }
-                _watcher = watcher;
-                _session++;
+            }
+            if (!shouldStart)
+            {
+                CloseWatcher(watcher);
+                return;
             }
 
             watcher.Start();
-            if (watcher.Status != BluetoothLEAdvertisementWatcherStatus.Started)
-            {
-                HandleWatcherStopped(watcher);
-                return;
-            }
-            lock (_gate)
-            {
-                if (!ReferenceEquals(_watcher, watcher))
-                    return;
-                Volatile.Write(ref _isScanning, 1);
-            }
-            StopRetryTimer();
-            EnsureCollectionTimers();
-            RaiseScanningStateChanged();
-            ResumeDiscoveryIfRequested();
+            CheckWatcherStart();
         }
-        catch (Exception ex) when (ex is PlatformNotSupportedException ||
-                                   ex is System.Runtime.InteropServices.COMException)
+        catch (Exception ex) when (ex is PlatformNotSupportedException or
+                                   UnauthorizedAccessException or System.Runtime.InteropServices.COMException)
         {
-            if (watcher != null)
-            {
-                watcher.Received -= OnAdvertisementReceived;
-                watcher.Stopped -= OnWatcherStopped;
-            }
-            lock (_gate)
-            {
-                if (ReferenceEquals(_watcher, watcher))
-                    _watcher = null;
-                _session++;
-            }
-            SetScanning(false);
-            SetDiscoveryActive(false);
-            ScheduleRetry();
+            var issue = $"Cannot start Bluetooth scan (0x{ex.HResult:X8})";
+            if (watcher is not null)
+                HandleWatcherStopped(watcher, issue);
+            else
+                ReportScannerIssue(issue);
         }
+    }
+
+    internal void CheckWatcherStart()
+    {
+        IBleAdvertisementWatcher? watcher;
+        lock (_gate)
+            watcher = _watcher;
+        if (watcher is null || IsScanning)
+            return;
+
+        BluetoothLEAdvertisementWatcherStatus status;
+        try
+        {
+            status = watcher.Status;
+        }
+        catch (System.Runtime.InteropServices.COMException ex)
+        {
+            HandleWatcherStopped(watcher, $"Cannot read Bluetooth scan status (0x{ex.HResult:X8})");
+            return;
+        }
+        switch (status)
+        {
+            case BluetoothLEAdvertisementWatcherStatus.Started:
+                lock (_gate)
+                {
+                    if (!ReferenceEquals(_watcher, watcher) || !_shouldRun)
+                        return;
+                    Volatile.Write(ref _isScanning, 1);
+                    Volatile.Write(ref _scannerIssue, null);
+                }
+                StopStartupTimer();
+                StopRetryTimer();
+                EnsureCollectionTimers();
+                ResumeDiscoveryIfRequested();
+                RaiseScanningStateChanged();
+                break;
+            case BluetoothLEAdvertisementWatcherStatus.Created:
+                // Start() returns before some adapters transition to Started.
+                if (_clock.GetElapsedTime(_startedAt) >= StartupTimeout)
+                {
+                    HandleWatcherStopped(watcher, "Bluetooth scanner did not finish starting");
+                    return;
+                }
+                if (_startupTimer is null)
+                {
+                    _startupTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher)
+                    {
+                        Interval = TimeSpan.FromMilliseconds(100)
+                    };
+                    _startupTimer.Tick += (_, _) => CheckWatcherStart();
+                    _startupTimer.Start();
+                }
+                break;
+            default:
+                HandleWatcherStopped(watcher, $"Bluetooth scanner status: {status}");
+                break;
+        }
+    }
+
+    private void StopStartupTimer()
+    {
+        _startupTimer?.Stop();
+        _startupTimer = null;
+    }
+
+    private void ReportScannerIssue(string issue)
+    {
+        if (Interlocked.Exchange(ref _scannerIssue, issue) != issue)
+            RaiseScanningStateChanged();
+        ScheduleRetry();
     }
 
     private void StopCore()
     {
         StopRetryTimer();
+        StopStartupTimer();
         _batchTimer?.Stop();
         _batchTimer = null;
         _cleanupTimer?.Stop();
@@ -232,20 +313,23 @@ public sealed class BleScanner : IBleScanner
         _discoveryTimer?.Stop();
         _discoveryTimer = null;
 
-        BluetoothLEAdvertisementWatcher? watcher;
+        IBleAdvertisementWatcher? watcher;
         lock (_gate)
         {
             watcher = _watcher;
             _watcher = null;
         }
-        if (watcher == null)
-            return;
+        if (watcher is not null)
+            CloseWatcher(watcher);
+    }
 
+    private void CloseWatcher(IBleAdvertisementWatcher watcher)
+    {
         watcher.Received -= OnAdvertisementReceived;
         watcher.Stopped -= OnWatcherStopped;
         try
         {
-            watcher.Stop();
+            watcher.Dispose();
         }
         catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException)
         {
@@ -254,7 +338,7 @@ public sealed class BleScanner : IBleScanner
     }
 
     private void OnAdvertisementReceived(
-        BluetoothLEAdvertisementWatcher sender,
+        object? sender,
         BluetoothLEAdvertisementReceivedEventArgs args)
     {
         long session;
@@ -367,38 +451,43 @@ public sealed class BleScanner : IBleScanner
             return !_disposed && _shouldRun && session == _session && IsDiscoveryActive;
     }
 
-    private void OnWatcherStopped(
-        BluetoothLEAdvertisementWatcher sender,
-        BluetoothLEAdvertisementWatcherStoppedEventArgs args) => HandleWatcherStopped(sender);
+    private void OnWatcherStopped(object? sender, BluetoothError error)
+    {
+        if (sender is IBleAdvertisementWatcher watcher)
+            HandleWatcherStopped(watcher, $"Bluetooth scan stopped: {error}");
+    }
 
-    private void HandleWatcherStopped(BluetoothLEAdvertisementWatcher sender)
+    private void HandleWatcherStopped(IBleAdvertisementWatcher sender, string issue)
     {
         long stoppedSession;
         lock (_gate)
         {
             if (!ReferenceEquals(sender, _watcher))
                 return;
-            sender.Received -= OnAdvertisementReceived;
-            sender.Stopped -= OnWatcherStopped;
+            // Detach before notifying the UI; late callbacks cannot affect a new watcher.
             _watcher = null;
             stoppedSession = ++_session;
-            SetScanning(false);
-            SetDiscoveryActive(false);
+            Volatile.Write(ref _isScanning, 0);
+            Volatile.Write(ref _isDiscoveryActive, 0);
+            Volatile.Write(ref _scannerIssue, issue);
             _rssiSmoother.ResetAll();
             _deviceBatch.DiscardPending();
         }
 
         RunOnDispatcher(() =>
         {
+            CloseWatcher(sender);
             lock (_gate)
             {
                 if (stoppedSession != _session)
                     return;
             }
+            StopStartupTimer();
             _batchTimer?.Stop();
             _batchTimer = null;
             _cleanupTimer?.Stop();
             _cleanupTimer = null;
+            RaiseScanningStateChanged();
             ScheduleRetry();
         });
     }
@@ -468,7 +557,7 @@ public sealed class BleScanner : IBleScanner
     private void ConfigureDiscoveryTimer()
     {
         _discoveryTimer?.Stop();
-        var remaining = _discoveryDeadlineUtc - DateTime.UtcNow;
+        var remaining = DiscoveryTimeRemaining;
         if (remaining <= TimeSpan.Zero)
         {
             StopDiscovery();
@@ -489,11 +578,16 @@ public sealed class BleScanner : IBleScanner
     {
         lock (_gate)
         {
-            if (_discoveryDeadlineUtc <= DateTime.UtcNow)
+            if (!IsScanning || _discoveryDeadline <= _clock.GetUtcNow())
                 return;
+            if (_requestedDiscoveryDuration is { } duration)
+            {
+                _discoveryDeadline = _clock.GetUtcNow() + duration;
+                _requestedDiscoveryDuration = null;
+            }
+            Volatile.Write(ref _isDiscoveryActive, 1);
         }
         ConfigureDiscoveryTimer();
-        SetDiscoveryActive(true);
     }
 
     private void SetScanning(bool value)

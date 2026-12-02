@@ -188,6 +188,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
             SetThemeBrush(window, "AccentDarkBrush", 37, 99, 235);
             SetThemeBrush(window, "DangerTextBrush", 248, 113, 113);
             SetThemeBrush(window, "SelectionBrush", 30, 64, 115);
+            SetThemeBrush(window, "RowHoverBrush", 38, 54, 75);
+            SetThemeBrush(window, "RowSelectionForegroundBrush", 241, 245, 249);
         }
         else
         {
@@ -205,6 +207,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
             SetThemeBrush(window, "AccentDarkBrush", 29, 78, 216);
             SetThemeBrush(window, "DangerTextBrush", 185, 28, 28);
             SetThemeBrush(window, "SelectionBrush", 219, 234, 254);
+            SetThemeBrush(window, "RowHoverBrush", 237, 244, 252);
+            SetThemeBrush(window, "RowSelectionForegroundBrush", 16, 43, 78);
         }
 
         window.Background = (System.Windows.Media.Brush)window.Resources["AppBackgroundBrush"];

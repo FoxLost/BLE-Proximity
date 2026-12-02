@@ -25,8 +25,7 @@ Karena harus pairing dulu baru bisa di tambahkan dan hanya bisa ke HP saja, kare
 - Konfigurasi threshold yang fleksibel (-50 hingga -95 dBm)
 
 ### 🔄 **Monitoring Proximity**
-- Timeout dan countdown baru dimulai setelah semua target yang dipantau keluar dari jangkauan.
-- Sinyal dari satu target yang kembali dalam jangkauan membatalkan countdown.
+- Hitung mundur mengikuti aturan multi-device yang dipilih, setelah kondisi terpenuhi selama timeout.
 - Bluetooth mati, sleep, atau perubahan target membatalkan countdown. Setelah pulih, aplikasi menunggu beacon baru.
 
 ### 📱 **Notifikasi Countdown**
@@ -41,7 +40,8 @@ Karena harus pairing dulu baru bisa di tambahkan dan hanya bisa ke HP saja, kare
 ### 👥 **Dukungan Multi-Device**
 - Simpan hingga 10 perangkat tepercaya.
 - Mode single-device hanya memantau target pilihan, tanpa menghapus perangkat lain dari daftar.
-- Mode multi-device memantau semua perangkat tepercaya. Aksi tidak dijalankan hingga masing-masing target pernah mengirim sinyal yang dapat dinilai dalam sesi monitoring tersebut.
+- Mode multi-device memantau semua perangkat tepercaya. **AND** (default) memicu aksi saat semua target menjauh; **OR** memicu aksi saat minimal satu target menjauh.
+- Perangkat yang belum pernah terdeteksi dalam sesi yang sedang berjalan tidak dianggap menjauh. Ini bisa menahan aksi di mode AND, tetapi tidak menahan perangkat lain yang menjauh di mode OR.
 
 ### 🎯 **System Tray Integration**
 - Berjalan di background dengan ikon system tray
@@ -92,6 +92,7 @@ dotnet run --project BLEProximity/BLEProximity.csproj
    - Jalankan aplikasi dan klik "Scan Devices"
    - Double-click perangkat BLE yang ingin dipantau atau klik kanan dan tambahkan
    - Perangkat akan ditambahkan ke daftar trusted devices
+   - Untuk menambah tanpa scan, isi **Device name** dan **Bluetooth MAC** di **Trusted Devices**, lalu klik **Add Device**. Alamat tersimpan langsung, tetapi perangkat tetap harus mengirim iklan BLE sebelum dapat dipantau.
    - **Rename perangkat**: Klik kanan pada perangkat di daftar trusted devices → pilih "Rename Device"
 
 ### 2. **Konfigurasi Threshold**
@@ -110,7 +111,8 @@ dotnet run --project BLEProximity/BLEProximity.csproj
 
 ### 5. **Pilih Mode Monitoring**
    - Untuk single-device, klik kanan perangkat tepercaya → **Use as Single-Device Target**.
-   - Aktifkan **Multi-device mode** jika aksi hanya boleh berjalan ketika semua perangkat tepercaya menjauh.
+   - Aktifkan **Multi-device mode**, pilih **AND — all devices away** atau **OR — any device away**, lalu klik **Save Settings**.
+   - Selama countdown, satu perangkat yang kembali membatalkan mode AND. Mode OR baru batal setelah tidak ada target yang masih dianggap menjauh.
 
 ### 6. **Kalibrasi Smart Ring atau Beacon**
    - Buka **Calibration**, lalu klik **Record Near** ketika berada dekat komputer.
@@ -212,9 +214,9 @@ Untuk uji dengan adapter sungguhan, aktifkan **Simulation**, pantau dua perangka
 ## 🐛 Troubleshooting
 
 ### Bluetooth Tidak Terdeteksi
-- Pastikan adapter Bluetooth mendukung BLE
-- Periksa driver Bluetooth terbaru
-- Restart Bluetooth service di Windows
+- Pastikan Bluetooth aktif di Windows dan adapter mendukung BLE.
+- Saat **Scan Devices** menunggu scanner siap, tombol **Stop** tetap bisa membatalkan permintaan. Countdown scan dimulai setelah scanner siap.
+- Jika aplikasi menampilkan `Bluetooth scan stopped` atau `Cannot start Bluetooth scan`, gunakan pesan tersebut untuk diagnosis. Jika scanner berjalan tetapi daftar kosong, pastikan perangkat sedang memancarkan iklan BLE; pairing saja tidak cukup.
 
 ### Aplikasi Tidak Auto-Start
 - Jalankan sebagai Administrator untuk akses registry
@@ -222,9 +224,9 @@ Untuk uji dengan adapter sungguhan, aktifkan **Simulation**, pantau dua perangka
 - Disable antivirus yang memblokir registry access
 
 ### Toast Notification Tidak Muncul
-- Pastikan Windows Notifications enabled
-- Periksa shortcut di Start Menu
-- Restart aplikasi untuk regenerate shortcut
+- Buka **Log → Test Desktop Notification**. Tes ini tidak menjalankan perintah atau mengunci PC.
+- Jika Windows menerima notifikasi tetapi banner tidak terlihat, periksa **Settings → System → Notifications**, **Do not disturb / Focus assist**, dan Notification Center.
+- Mode **Simulation** tetap menampilkan toast countdown tanpa menjalankan perintah. **Pause Execution** menonaktifkan toast countdown, tetapi tombol tes tetap bisa digunakan.
 
 ### False Positive Out-of-Range
 - Turunkan nilai alpha EMA (0.1-0.2)

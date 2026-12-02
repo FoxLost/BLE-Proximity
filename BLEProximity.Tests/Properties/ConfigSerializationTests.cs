@@ -83,6 +83,7 @@ public class ConfigSerializationTests
     private static Gen<AppConfig> AppConfigGen =>
         from startWithWindows in Arb.Generate<bool>()
         from useMultiDevice in Arb.Generate<bool>()
+        from deviceRule in Gen.Elements(MultiDeviceRule.And, MultiDeviceRule.Or)
         from darkMode in Arb.Generate<bool>()
         from singleTargetMac in NullableStringGen
         from deviceCount in Gen.Choose(0, 5)
@@ -100,6 +101,7 @@ public class ConfigSerializationTests
         {
             StartWithWindows = startWithWindows,
             UseMultiDevice = useMultiDevice,
+            DeviceRule = deviceRule,
             DarkMode = darkMode,
             SingleTargetMac = singleTargetMac,
             TrustedDevices = trustedDevices.ToList(),
@@ -141,6 +143,7 @@ public class ConfigSerializationTests
         // Compare all fields
         return original.StartWithWindows == deserialized.StartWithWindows
             && original.UseMultiDevice == deserialized.UseMultiDevice
+            && original.DeviceRule == deserialized.DeviceRule
             && original.DarkMode == deserialized.DarkMode
             && original.SingleTargetMac == deserialized.SingleTargetMac
             && original.InRangeThreshold == deserialized.InRangeThreshold

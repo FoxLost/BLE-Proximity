@@ -1,74 +1,65 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Microsoft.Toolkit.Uwp.Notifications;
 using Windows.UI.Notifications;
 
 namespace BLEProximity.Services;
 
-/// <summary>
-/// Displays and manages Windows toast notifications for the BLE Proximity countdown.
-/// Uses Microsoft.Toolkit.Uwp.Notifications for toast content building and
-/// ToastNotificationManager for targeted dismissal.
-/// </summary>
 public class ToastNotifier : IToastNotifier
 {
-    private const string ToastTag = "blelock_countdown";
+    private const string CountdownTag = "ble_countdown";
+    private const string TestTag = "ble_test";
 
-    public bool IsToastVisible { get; private set; }
-
-    /// <summary>
-    /// Displays a countdown toast notification with the BLE Proximity warning.
-    /// Shows title "BLE Proximity Warning", device name, command to execute,
-    /// and a text indication of the countdown duration.
-    /// Tags the toast with "blelock_countdown" for targeted dismissal.
-    /// </summary>
-    /// <param name="deviceName">Name of the device that went out of range.</param>
-    /// <param name="command">The command that will be executed after countdown.</param>
-    /// <param name="countdownSeconds">Duration of the countdown in seconds.</param>
-    public void ShowCountdownToast(string deviceName, string command, int countdownSeconds)
+    public string? ShowCountdownToast(string deviceName, string command, int countdownSeconds, bool simulation)
     {
-        try
-        {
-            new ToastContentBuilder()
-                .AddText("BLE Proximity Warning")
-                .AddText($"Device: {deviceName}")
-                .AddText($"Command: {command}")
-                .AddText($"Executing in {countdownSeconds} seconds...")
-                .Show(toast =>
-                {
-                    toast.Tag = ToastTag;
-                });
-
-            IsToastVisible = true;
-        }
-        catch (Exception ex)
-        {
-            // Requirement 5.5: If toast fails to display due to system restrictions
-            // or missing AppUserModelID shortcut, log the failure and proceed
-            // without blocking command execution.
-            Debug.WriteLine($"[ToastNotifier] Failed to show countdown toast: {ex.Message}");
-            IsToastVisible = false;
-        }
+        var title = simulation ? "BLE Proximity — Simulation" : "BLE Proximity — Out of range";
+        var action = simulation
+            ? $"Would run {command} in {countdownSeconds}s. No command will run."
+            : $"{command} in {countdownSeconds}s.";
+        return Show(title, $"{deviceName} out of range", action, CountdownTag, TimeSpan.FromSeconds(countdownSeconds));
     }
 
-    /// <summary>
-    /// Dismisses the countdown toast notification using the "blelock_countdown" tag.
-    /// Uses ToastNotificationManager.History.Remove for targeted dismissal.
-    /// If dismissal fails, logs a warning and sets IsToastVisible to false.
-    /// </summary>
+    public string? ShowTestToast() =>
+        Show("BLE Proximity — Test notification", "No command will run.", null, TestTag, TimeSpan.FromMinutes(2));
+
     public void DismissCountdownToast()
     {
         try
         {
-            ToastNotificationManagerCompat.History.Remove(ToastTag);
-            IsToastVisible = false;
+            ToastNotificationManagerCompat.History.Remove(CountdownTag);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (IsNotificationError(ex))
         {
-            // Requirement 5.3: If toast dismissal fails, log warning.
-            // The caller (ProximityMonitor) should abort countdown and return
-            // to monitoring state without executing the command.
-            Debug.WriteLine($"[ToastNotifier] Failed to dismiss countdown toast: {ex.Message}");
-            IsToastVisible = false;
+            Debug.WriteLine($"[ToastNotifier] Cannot dismiss countdown: {ex.Message}");
         }
     }
+
+    private static string? Show(string title, string message, string? action, string tag, TimeSpan expiration)
+    {
+        try
+        {
+            var sender = ToastNotificationManagerCompat.CreateToastNotifier();
+            var setting = sender.Setting;
+            if (setting != NotificationSetting.Enabled)
+                return $"Windows notifications are disabled ({setting}). Check Settings > System > Notifications.";
+
+            var builder = new ToastContentBuilder().AddText(title).AddText(message);
+            if (action is not null)
+                builder.AddText(action);
+
+            sender.Show(new ToastNotification(builder.GetXml())
+            {
+                Tag = tag,
+                ExpirationTime = DateTimeOffset.UtcNow + expiration
+            });
+            return null;
+        }
+        catch (Exception ex) when (IsNotificationError(ex))
+        {
+            return $"Windows notification failed (0x{ex.HResult:X8}): {ex.Message}";
+        }
+    }
+
+    private static bool IsNotificationError(Exception ex) => ex is ExternalException or InvalidOperationException
+        or UnauthorizedAccessException or PlatformNotSupportedException or TypeInitializationException;
 }
